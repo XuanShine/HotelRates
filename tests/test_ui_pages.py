@@ -189,6 +189,25 @@ class PagesTests(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(db.execute("SELECT COUNT(*) FROM prix_concurrents").fetchone(), (7,))
             db.close()
 
+    async def test_history_from_an_old_copy_of_the_sheet(self):
+        tomorrow = TODAY + pd.Timedelta(days=1)
+        year_before = tomorrow - data.A_YEAR
+        copied = year_before - pd.Timedelta(days=20)
+        with patch.object(history, "_now", return_value=f"{copied:%Y-%m-%d} 00:00:00"):
+            history.save_competitor_price(year_before, "LaPoste", 66, "sheet")
+        history.save_competitor_price(tomorrow, "LaPoste", 75, "xotelo")
+        async with self.user() as user:
+            await user.open("/historique")
+            await user.should_see("1 prix sur 1 datent de plus de 14 jours avant la nuit", retries=20)
+            self.assertEqual(self.table(user).rows[1]["before"]["tip"], f"66{NBSP}€ le {copied:%d/%m/%Y}")
+
+            month, = [label for label, (first, last) in data.periods(year_before, tomorrow).items() if first <= year_before <= last]
+            user.find(marker="period").click()
+            user.find(month).click()
+            await user.should_see(f"La comparaison commence avec la nuit du {tomorrow:%d/%m/%Y}", retries=20)
+            # A single reading day: it is a column of its own, not counted back from each night.
+            self.assertEqual([column["label"] for column in self.table(user).columns], ["Nuit", "Dernier prix", f"{copied:%d/%m}"])
+
     async def test_automation(self):
         write_journal((30, "INFO", "cleanup... DONE"), (4, "ERROR", "yield_revenue... FAILED"))
         with open(data_dir() / "automate.log", "a", encoding="utf-8") as journal:

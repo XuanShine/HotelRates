@@ -10,6 +10,7 @@ from . import charts, data, theme
 from .formats import NBSP, cents, euros, full_day, number, short_day
 
 DAYS = 14  # jours de relevé affichés à la fois
+EARLY = 14  # un prix relevé plus de jours avant la nuit a pu changer ensuite
 CELL = """
 <q-td :props="props" class="cursor-pointer">
     <span v-if="props.value" :class="'reading ' + props.value.way" :title="props.value.tip">
@@ -52,7 +53,7 @@ class HistoryView:
         with ui.row().classes("w-full gap-3"):
             self.hotel = ui.select({hotel: hotel for hotel in hotels} | {name: f"{name} (mon prix)"},
                                    label="Hôtel", value=hotels[0], on_change=self.load)
-            self.period = ui.select(list(self.periods), label="Nuits", value=next(iter(self.periods)), on_change=self.load)
+            self.period = ui.select(list(self.periods), label="Nuits", value=next(iter(self.periods)), on_change=self.load).mark("period")
             for field in (self.hotel, self.period):
                 field.props("outlined dense").classes("bg-white w-56 max-sm:w-full")
         self.content = ui.column().classes("w-full gap-4")
@@ -75,17 +76,19 @@ class HistoryView:
         mine = await run.io_bound(history.my_prices, self.name, first - data.A_YEAR, last)
         if chosen != (self.hotel.value, self.period.value):
             return  # un autre choix est arrivé pendant la lecture, il a son propre chargement
-        events = data.last_events(mine)
+        events, now, before = data.last_events(mine), data.last_prices(readings), data.last_prices(a_year_before)
 
         self.nights = pd.DataFrame(index=pd.date_range(first, last))
-        self.nights["current"] = data.last_prices(readings)
+        self.nights["current"], self.nights["current_at"] = now["prix"], now["releve_le"]
         self.nights["event"] = [events.get(night, "") for night in self.nights.index]
         self.nights["night_before"] = self.nights.index - data.A_YEAR
-        self.nights["before"] = self.nights["night_before"].map(data.last_prices(a_year_before))
+        self.nights["before"] = self.nights["night_before"].map(before["prix"])
+        self.nights["before_at"] = pd.to_datetime(self.nights["night_before"].map(before["releve_le"]))
         self.nights["event_before"] = [events.get(night, "") for night in self.nights["night_before"]]
-        # Pour des nuits passées, les mêmes dates de relevé ne disent rien : on aligne sur chaque nuit.
         self.past = last < pd.Timestamp.now().normalize()
-        self.prices, self.changes = data.evolution(readings, before_night=self.past)
+        # Pour des nuits passées, les mêmes dates de relevé ne disent rien : on compte les jours avant chaque nuit.
+        self.aligned = self.past and data.reading_days(readings) > DAYS
+        self.prices, self.changes = data.evolution(readings, before_night=self.aligned)
         self.newest = len(self.prices.columns)  # position du dernier jour affiché
 
         self.content.clear()
@@ -108,7 +111,7 @@ class HistoryView:
                     self.newer = ui.button(icon="chevron_right", on_click=lambda: self.turn(DAYS))
                     self.older.props('flat round dense color=info aria-label="Relevés plus anciens"')
                     self.newer.props('flat round dense color=info aria-label="Relevés plus récents"')
-        if self.prices.empty:
+        if self.nights["current"].isna().all():
             ui.label("Aucun prix relevé pour cet hôtel sur cette période.").classes("muted")
             return
         with ui.row().classes("gap-x-4 gap-y-1 items-center muted text-xs"):
@@ -117,7 +120,7 @@ class HistoryView:
                     ui.icon(f"arrow_drop_{way}", size="16px")
                     ui.label(text).classes("inline")
             ui.label("depuis le relevé précédent. Prix en euros. "
-                     + ("J−3 : trois jours avant la nuit. " if self.past else "")
+                     + ("J−3 : trois jours avant la nuit. " if self.aligned else "")
                      + "Cliquer sur une nuit pour comparer les hôtels.")
         self.table = ui.table(columns=[], rows=[], row_key="night", pagination=31, pagination_controls=len(self.nights) > 31)
         self.table.props("dense flat rows-per-page-options=[31,62,0]").classes("w-full first-column-fixed")
@@ -133,7 +136,7 @@ class HistoryView:
         shown = self.prices.columns[max(self.newest - DAYS, 0):self.newest]
         if total > DAYS:
             first, last = (_day_label(day, "%d/%m/%Y") for day in (shown[0], shown[-1]))
-            self.dates.text = f"{first} à {last}" if self.past else f"{first} au {last}"
+            self.dates.text = f"{first} à {last}" if self.aligned else f"{first} au {last}"
             self.older.set_enabled(shown[0] != self.prices.columns[0])
             self.newer.set_enabled(self.newest < total)
 
@@ -152,7 +155,8 @@ class HistoryView:
         row = {
             "night": f"{night:%Y-%m-%d}", "night_text": short_day(night, year=False),
             "weekend": night.weekday() in (4, 5), "event": about["event"],
-            "current": _cell(about["current"]), "before": _cell(about["before"]),
+            "current": _cell(about["current"], read_at=about["current_at"]),
+            "before": _cell(about["before"], read_at=about["before_at"]),
         }
         if night in self.prices.index:
             row |= {str(day): _cell(self.prices.loc[night, day], self.changes.loc[night, day]) for day in shown}
@@ -162,12 +166,18 @@ class HistoryView:
 
     def _show_years(self):
         ui.label("Face à l'année précédente").classes("font-semibold")
-        if self.nights["before"].isna().all():
-            ui.label(f"Aucun prix enregistré un an plus tôt pour ces nuits. L'historique a commencé le "
-                     f"{self.recorded['since']:%d/%m/%Y} : la comparaison se remplira au bout d'un an.").classes("muted")
-            return
-        theme.legend([("line", charts.MINE, self.hotel.value), ("line", charts.OTHERS, "Un an plus tôt, même jour de la semaine")])
         nights = self.nights.copy()
+        count = nights["before"].count()
+        if not count:
+            start = self.recorded["first"] + data.A_YEAR
+            ui.label("Aucun prix enregistré un an plus tôt pour ces nuits."
+                     + (f" La comparaison commence avec la nuit du {start:%d/%m/%Y}." if start > nights.index[-1] else "")).classes("muted")
+            return
+        early = ((nights["night_before"] - nights["before_at"]).dt.days > EARLY).sum()
+        if early:
+            ui.label(f"Un an plus tôt, {early} prix sur {count} datent de plus de {EARLY} jours avant la nuit : "
+                     "ils ont pu changer ensuite.").classes("muted")
+        theme.legend([("line", charts.MINE, self.hotel.value), ("line", charts.OTHERS, "Un an plus tôt, même jour de la semaine")])
         for name in ("current", "before"):  # un prix aberrant écraserait la courbe
             nights[name] = nights[name].where(nights[name] <= MAX_COMPETITOR_PRICE)
         ui.echart(charts.years(nights, self.hotel.value)).classes("w-full h-64")
@@ -207,12 +217,16 @@ def _day_label(day, date_format):
     return f"{day:{date_format}}" if isinstance(day, pd.Timestamp) else f"J{number(day)}" if day else "J"
 
 
-def _cell(value, change=0):
-    """Prix arrondi, avec sa couleur. Le montant exact et la variation sont dans l'infobulle."""
+def _cell(value, change=0, read_at=None):
+    """Prix arrondi, avec sa couleur. L'infobulle donne le montant exact, puis la variation ou la date."""
     if pd.isna(value):
         return None
     way = "up" if change > 0 else "down" if change < 0 else ""
-    tip = euros(value, cents(value)) + (f", {euros(change, cents(change), signed=True)}" if way else "")
+    tip = euros(value, cents(value))
+    if way:
+        tip += f", {euros(change, cents(change), signed=True)}"
+    if read_at is not None:
+        tip += f" le {read_at:%d/%m/%Y}"
     return {"text": number(value), "way": way, "tip": tip}
 
 

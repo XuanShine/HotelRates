@@ -1,10 +1,12 @@
 Aroma: 
     key: 10vet57RQGSTB2SLOLhwJPehER9nU6gixURsYHv6NULU
     veille: True
-    days: 30
+    days: 90
     calcul: True
     channelManager: True
     dispo: True
+    copies:  # anciennes copies de Feuille1, reprises une fois dans l'historique : onglet et jour de la copie
+        Test_Feuille: 2026-05-16
 # HotelLaPoste: 
 #     key: 1RdMYizuQI7Mlv_Qt2Nswvqqwk1s8xHLguVc-GTH4PVQ
 #     veille: True

@@ -52,23 +52,54 @@ def _day(night):
     return pd.Timestamp(night).strftime("%Y-%m-%d")
 
 
+def _start_of(day):
+    return f"{_day(day)} 00:00:00"
+
+
 # --- Écriture, par l'automate ---
 # Un disque plein ou une base abîmée est signalé dans le journal, sans arrêter les prix.
 never_blocks = logger.catch(message="Historique non enregistré")
 
 
-def _save(table, rows):
-    if rows:
+def _save(**tables):
+    """_save(mes_prix=lignes) : tout est enregistré, ou rien. Renvoie le nombre de lignes."""
+    tables = {table: rows for table, rows in tables.items() if rows}
+    if tables:
         db_path().parent.mkdir(parents=True, exist_ok=True)
         with closing(sqlite3.connect(db_path(), timeout=30)) as db, db:
             db.executescript(SCHEMA)
-            db.executemany(f"INSERT INTO {table} VALUES ({', '.join('?' * len(rows[0]))})", rows)
-    return len(rows)
+            for table, rows in tables.items():
+                db.executemany(f"INSERT INTO {table} VALUES ({', '.join('?' * len(rows[0]))})", rows)
+    return sum(len(rows) for rows in tables.values())
+
+
+def _competitor_rows(df, hotels, read_at):
+    """Prix d'un onglet du Sheet, sans les montants aberrants."""
+    prices = df.reindex(columns=list(hotels)).apply(pd.to_numeric, errors="coerce")
+    prices = prices.mask(outliers(prices))
+    return [
+        (read_at, _day(night), hotel, float(price), "sheet")
+        for hotel in prices
+        for night, price in prices[hotel].dropna().items()
+    ]
+
+
+def _my_rows(hotel, df, read_at):
+    """Mon prix, les chambres, la règle et l'événement de chaque nuit d'un onglet du Sheet."""
+    numbers = df[["Aroma", "Libre", "Dispo"]].apply(pd.to_numeric, errors="coerce")
+    numbers["Aroma"] = numbers["Aroma"].clip(MIN_PRICE, MAX_PRICE).round(2)
+    texts = df.reindex(columns=["maj", "Evenement"])
+    rows = []
+    for night in df.index:
+        price, free, rooms = (None if pd.isna(value) else float(value) for value in numbers.loc[night])
+        if price is not None or free is not None:
+            rows.append((read_at, _day(night), hotel, price, free, rooms, *map(cell_text, texts.loc[night])))
+    return rows
 
 
 @never_blocks
 def save_competitor_price(night, hotel, price, source):
-    return _save("prix_concurrents", [(_now(), _day(night), hotel, float(price), source)])
+    return _save(prix_concurrents=[(_now(), _day(night), hotel, float(price), source)])
 
 
 @never_blocks
@@ -79,27 +110,28 @@ def save_sheet_prices(df, hotels):
     """
     with closing(_connect_to_read()) as db:
         known = set(db.execute("SELECT DISTINCT nuit, hotel FROM prix_concurrents"))
-    prices = df[list(hotels)].apply(pd.to_numeric, errors="coerce")
-    prices = prices.mask(outliers(prices))
-    now = _now()
-    rows = [
-        (now, _day(night), hotel, float(price), "sheet")
-        for hotel in prices
-        for night, price in prices[hotel].dropna().items()
-        if (_day(night), hotel) not in known
-    ]
-    return _save("prix_concurrents", rows)
+    rows = _competitor_rows(df, hotels, _now())
+    return _save(prix_concurrents=[row for row in rows if row[1:3] not in known])
+
+
+@never_blocks
+def save_copy(hotel, df, hotels, day):
+    """Reprend une ancienne copie du Sheet : ce qui était connu le jour `day`."""
+    read_at = _start_of(day)
+    return _save(prix_concurrents=_competitor_rows(df, hotels, read_at), mes_prix=_my_rows(hotel, df, read_at))
+
+
+def has_copy(hotel, day):
+    """Vrai si la copie de ce jour est déjà dans l'historique."""
+    with closing(_connect_to_read()) as db:
+        found = db.execute("SELECT 1 FROM mes_prix WHERE hotel = ? AND releve_le = ? LIMIT 1", (hotel, _start_of(day)))
+        return found.fetchone() is not None
 
 
 @never_blocks
 def save_my_prices(hotel, df):
     """Les nuits à venir dont le prix, les chambres libres, la règle ou l'événement a changé."""
     today = pd.Timestamp.now().normalize()
-    df = df[df.index >= today]
-    numbers = df[["Aroma", "Libre", "Dispo"]].apply(pd.to_numeric, errors="coerce")
-    numbers["Aroma"] = numbers["Aroma"].clip(MIN_PRICE, MAX_PRICE).round(2)
-    texts = df.reindex(columns=["maj", "Evenement"])
-
     with closing(_connect_to_read()) as db:
         # Avec un seul MAX, SQLite prend les autres colonnes sur la même ligne : la dernière.
         last = {
@@ -110,16 +142,8 @@ def save_my_prices(hotel, df):
                 (hotel, _day(today)),
             )
         }
-    now = _now()
-    rows = []
-    for night in df.index:
-        current = (
-            *(None if pd.isna(value) else float(value) for value in numbers.loc[night]),
-            *(cell_text(value) for value in texts.loc[night]),
-        )
-        if any(value is not None for value in current[:2]) and current != last.get(_day(night)):
-            rows.append((now, _day(night), hotel, *current))
-    return _save("mes_prix", rows)
+    rows = _my_rows(hotel, df[df.index >= today], _now())
+    return _save(mes_prix=[row for row in rows if row[3:] != last.get(row[1])])
 
 
 def cell_text(value):

@@ -68,11 +68,18 @@ def catch_exceptions(job_func):
 
 
 @catch_exceptions
-def start_history(sheet_key):
+def start_history(sheet_key, copies=None):
+    """Reprend dans l'historique le Sheet, puis ses anciennes copies : {onglet: jour de la copie}."""
     logger.info(f"start_history... (key: {sheet_key})")
     df, trip_key = veille_competitive.load_df_and_concurrents(sheet_key)
     saved = history.save_sheet_prices(df, trip_key)
-    logger.info(f"start_history... DONE ({saved} price(s) taken from the Sheet)")
+    logger.info(f"{saved} price(s) taken from the Sheet")
+    hotel = client_name(sheet_key)
+    for tab, day in (copies or {}).items():
+        if not history.has_copy(hotel, day):
+            saved = history.save_copy(hotel, sheets.load_df(sheet_key, tab), trip_key, day)
+            logger.info(f"{saved} row(s) taken from {tab}, copied on {day}")
+    logger.info("start_history... DONE")
 
 @catch_exceptions
 def schedule_fill_one_missing_price_random(sheet_key):
@@ -175,7 +182,7 @@ def cleanup(sheet_key):
 def load_clients():
     for data_client in read_clients().values():
         if data_client.get("veille"):
-            start_history(data_client["key"])
+            start_history(data_client["key"], data_client.get("copies"))
             schedule.every(7).to(13).minutes.do(schedule_fill_one_missing_price_random, data_client["key"])
             schedule.every().day.at("01:10").do(schedule_find_price_today, data_client["key"])
             schedule.every(10).minutes.do(

@@ -252,6 +252,13 @@ class EvolutionTests(unittest.TestCase):
         self.assertEqual(self.rows(prices), [[82, 75, 75], [70, 90, None]])
         self.assertEqual(self.rows(changes), [[None, -7, 0], [None, 20, None]])
 
+    def test_readings_long_before_the_night_only_give_the_change(self):
+        with patch.object(history, "_now", return_value="2026-05-16 00:00:00"):
+            history.save_competitor_price("2027-01-02", "LaPoste", 100, "sheet")
+        prices, changes = data.evolution(history.competitor_prices(), before_night=True)
+        self.assertEqual(list(prices.columns), [-32, -30, -29])
+        self.assertEqual(self.rows(changes)[0], [-18, -7, 0])
+
     def test_a_price_copied_from_the_sheet_after_the_night_is_its_last_price(self):
         with patch.object(history, "_now", return_value="2027-01-10 08:00:00"):
             history.save_competitor_price("2027-01-02", "LaPoste", 99, "sheet")
@@ -273,11 +280,15 @@ class EvolutionTests(unittest.TestCase):
         self.assertEqual(data.by_day(history.competitor_prices(day(1), day(1)), history.my_prices("Aroma"))["Aroma"].tolist(), [88.5])
 
     def test_last_prices_events_and_empty_history(self):
-        self.assertEqual(data.last_prices(history.competitor_prices()).tolist(), [75, 90])
+        last = data.last_prices(history.competitor_prices())
+        self.assertEqual(last["prix"].tolist(), [75, 90])
+        self.assertEqual(last["releve_le"].dt.day.tolist(), [4, 4])
+        self.assertEqual(data.reading_days(history.competitor_prices()), 4)
         nothing = history.competitor_prices(hotel="IbisCannes")
         self.assertTrue(data.evolution(nothing)[0].empty)
         self.assertTrue(data.by_day(nothing, history.my_prices("Aroma")).empty)
         self.assertTrue(data.last_prices(history.my_prices("Aroma")).empty)
+        self.assertEqual(data.reading_days(nothing), 0)
         self.assertEqual(data.last_events(history.my_prices("Aroma")), {})
         for event in ("Mipim", "Festival de Cannes"):
             history.save_my_prices("Aroma", pd.DataFrame(

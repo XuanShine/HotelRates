@@ -3,7 +3,7 @@ import os
 import sqlite3
 import sys
 import unittest
-from datetime import datetime
+from datetime import date, datetime
 from pathlib import Path
 from unittest.mock import patch
 
@@ -118,10 +118,10 @@ class RecordingTests(unittest.TestCase):
             [night(-1), "", 60, 70, 80, ""],
             [night(0), "", 70, 4545, 90, ""],
         ])
-        hotels = FakeWorksheet("configHotelsConcurrents", [
+        self.hotels = FakeWorksheet("configHotelsConcurrents", [
             ["nom", "clé"], ["LaPoste", "g1-d1"], ["IbisCannes", "g1-d2"], ["IbisMouans", "g1-d3"], ["Casabella", "g1-d4"],
         ])
-        self.enterContext(use_worksheets(self.feuille1, hotels))
+        self.enterContext(use_worksheets(self.feuille1, self.hotels))
 
     def test_the_sheet_fills_what_the_history_lacks(self):
         history.save_competitor_price(day(0), "LaPoste", 75, "xotelo")  # the first start could not read the Sheet
@@ -132,6 +132,34 @@ class RecordingTests(unittest.TestCase):
         self.assertEqual(found.groupby("hotel")["prix"].apply(list).to_dict(), {
             "IbisCannes": [70], "IbisMouans": [80, 90], "LaPoste": [75, 60],
         })
+
+    def test_an_old_copy_of_the_sheet_is_taken_once_with_its_date(self):
+        copy = FakeWorksheet("Copie", [
+            ["", "Evenement", "maj", "Dispo", "Libre", "Aroma", "LaPoste", "IbisCannes"],
+            [night(-200), "Festival", 20, 24, 4, 98.44, 88, 251],
+            [night(0), "", "", 32, 30, 3000, 65, 4545],
+        ])
+        copies = {"Copie": date(2026, 5, 16)}
+        with use_worksheets(self.feuille1, self.hotels, copy):
+            scheduler.start_history("key", copies)
+        scheduler.start_history("key", copies)  # the tab can be deleted afterwards
+
+        found = history.competitor_prices()
+        old = found[found["releve_le"] == "2026-05-16"]
+        self.assertEqual(old[["nuit", "hotel", "prix", "source"]].values.tolist(), [
+            [day(-200), "LaPoste", 88, "sheet"], [day(0), "LaPoste", 65, "sheet"], [day(-200), "IbisCannes", 251, "sheet"],
+        ])
+        self.assertEqual(history.competitor_prices(day(0), day(0), "LaPoste")["prix"].tolist(), [65, 70])
+        mine = history.my_prices("key")
+        self.assertEqual(mine["releve_le"].unique().tolist(), [pd.Timestamp("2026-05-16")])
+        self.assertEqual(mine[["prix", "libre", "dispo"]].values.tolist(), [[98.44, 4, 24], [600, 30, 32]])
+        self.assertEqual((mine["maj"][0], mine["evenement"][0]), ("20", "Festival"))
+
+    def test_a_missing_copy_is_told_and_the_sheet_is_still_taken(self):
+        with captured_logs() as logs:
+            scheduler.start_history("key", {"Copie": date(2026, 5, 16)})
+        self.assertEqual(len(history.competitor_prices()), 5)
+        self.assertTrue([line for line in logs if line.startswith("ERROR start_history... FAILED")], logs)
 
     def test_each_price_is_recorded_with_its_source_even_if_the_sheet_fails(self):
         def fetch(hotel, tr_key, night):

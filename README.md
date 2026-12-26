@@ -43,6 +43,17 @@ Par défaut, seule la machine qui l'héberge y a accès. Pour l'ouvrir d'ailleur
 
 À chaque démarrage, l'automate copie dans l'historique les prix du Sheet qui n'y sont pas encore.
 
+### Compléter l'historique avec une ancienne copie du Sheet
+
+Une copie de Feuille1 gardée dans un autre onglet peut servir de point de comparaison. L'ajouter à `clients.yml`, avec le jour où elle a été faite :
+
+```yaml
+    copies:
+        Test_Feuille: 2026-05-16
+```
+
+L'automate la reprend à son prochain démarrage, une seule fois : l'onglet peut ensuite être supprimé.
+
 ## Règle d'une nuit
 
 L'interface remplit la colonne `maj` du Sheet. On peut aussi l'écrire à la main :
@@ -59,7 +70,7 @@ L'interface remplit la colonne `maj` du Sheet. On peut aussi l'écrire à la mai
 
 | Fichier | Contenu |
 |---|---|
-| `clients.yml` | hôtels gérés, et `days` : nombre de jours à venir dont les prix sont relevés en continu |
+| `clients.yml` | hôtels gérés. `days` : nombre de jours à venir dont les prix sont relevés en continu. `copies` : anciennes copies du Sheet à reprendre dans l'historique |
 | `hotels.yml` | concurrents pris en compte dans le calcul |
 | `.env` | identifiants et options ci-dessous |
 

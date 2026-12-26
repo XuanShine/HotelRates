@@ -285,6 +285,7 @@ def update_answer(entries, asked, now=None):
 # --- Historique ---
 
 A_YEAR = pd.Timedelta(days=364)  # un an plus tôt tombe le même jour de la semaine
+FURTHEST = 90  # jours avant la nuit : plus tôt, les relevés sont trop rares pour être alignés
 
 
 def periods(first, last):
@@ -311,10 +312,14 @@ def evolution(readings, before_night=False):
     """Prix d'un hôtel, et variation de chacun depuis le relevé précédent.
 
     Deux tableaux : une ligne par nuit, une colonne par jour de relevé, vides sans relevé ce jour-là.
-    Avec `before_night`, les jours se comptent par rapport à chaque nuit : -3, -2, -1, 0.
+    Avec `before_night`, les jours se comptent par rapport à chaque nuit, de -90 à 0.
     """
     prices = _daily(readings, "nuit", "jour_j" if before_night else "jour")
-    return prices, prices - prices.ffill(axis=1).shift(axis=1)
+    changes = prices - prices.ffill(axis=1).shift(axis=1)
+    if before_night:
+        near = prices.columns[prices.columns >= -FURTHEST]
+        prices, changes = prices[near], changes[near]
+    return prices, changes
 
 
 def by_day(readings, my_readings):
@@ -328,8 +333,14 @@ def by_day(readings, my_readings):
 
 
 def last_prices(readings):
-    """Dernier prix connu de chaque nuit."""
-    return readings.dropna(subset="prix").drop_duplicates("nuit", keep="last").set_index("nuit")["prix"].sort_index()
+    """Dernier prix connu de chaque nuit, et sa date de relevé : colonnes prix et releve_le."""
+    last = readings.dropna(subset="prix").drop_duplicates("nuit", keep="last")
+    return last.set_index("nuit")[["prix", "releve_le"]].sort_index()
+
+
+def reading_days(readings):
+    """Nombre de jours où au moins un prix a été relevé."""
+    return pd.to_datetime(readings["releve_le"]).dt.normalize().nunique()
 
 
 def last_events(my_readings):
