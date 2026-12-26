@@ -9,6 +9,7 @@ import yaml
 import pandas as pd
 import numpy as np
 from random import choice
+from . import history
 from .adapters import sheets as ss
 from .limits import MAX_COMPETITOR_PRICE, outliers
 from .paths import REPO_ROOT
@@ -132,32 +133,32 @@ def _trip_price(hotel, night) -> int:
 
 
 def fetch_price(hotel, tr_key, night):
-    """Prix direct, puis Xotelo, puis Agoda, puis Trip.com."""
+    """(prix, source) : site direct, puis Xotelo, puis Agoda, puis Trip.com. (0, None) sans prix."""
     module_name = DIRECT_BY_SHORT.get(hotel) or DIRECT_BY_TRIP.get(str(tr_key))
     if module_name:
         price = _direct_price(module_name, night)
         if price > 0:
             logger.debug(f"{hotel} via {module_name}: {price}")
-            return price
+            return price, "direct"
         logger.info(f"{hotel}: {module_name} sans prix, fallback xotelo")
 
     price = _xotelo_price(tr_key, night)
     if price > 0:
         logger.debug(f"{hotel} via xotelo: {price}")
-        return price
+        return price, "xotelo"
     logger.info(f"{hotel}: xotelo sans prix, fallback scrape_agoda_grasse")
 
     price = _agoda_price(hotel, night)
     if price > 0:
         logger.debug(f"{hotel} via scrape_agoda_grasse: {price}")
-        return price
+        return price, "agoda"
     logger.info(f"{hotel}: scrape_agoda_grasse sans prix, fallback scrape_trip_grasse")
 
     price = _trip_price(hotel, night)
     if price > 0:
         logger.debug(f"{hotel} via scrape_trip_grasse: {price}")
-        return price
-    return 0
+        return price, "trip"
+    return 0, None
 
 
 def load_df_and_concurrents(key:str) -> tuple[object, dict]:
@@ -191,12 +192,18 @@ def load_df_and_concurrents(key:str) -> tuple[object, dict]:
 # sheets.export_values. Un échec donne NaN, qui laisse l'ancien prix dans le Sheet.
 
 def find_price(trip_key, dt_date=None, hotels=None):
-    """Prix d'une nuit (aujourd'hui par défaut) chez les concurrents (tous par défaut)."""
+    """Prix d'une nuit (aujourd'hui par défaut) chez les concurrents (tous par défaut).
+
+    Chaque prix trouvé va aussitôt dans l'historique.
+    """
     night = pd.Timestamp(dt_date or date.today())
     prices = {}
     for hotel in hotels or trip_key:
         logger.debug(f"update {night} {hotel}")
-        prices[hotel] = fetch_price(hotel, trip_key[hotel], night) or np.nan
+        price, source = fetch_price(hotel, trip_key[hotel], night)
+        if price:
+            history.save_competitor_price(night, hotel, price, source)
+        prices[hotel] = price or np.nan
     return pd.DataFrame(prices, index=[night], dtype=float)
 
 

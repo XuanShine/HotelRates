@@ -1,4 +1,8 @@
 """In-memory stand-ins for the Google Sheet and the WuBook account."""
+import atexit
+import os
+import shutil
+import tempfile
 import threading
 from contextlib import contextmanager
 from datetime import datetime, timedelta
@@ -6,11 +10,16 @@ from types import SimpleNamespace
 from unittest.mock import patch
 from xmlrpc.server import SimpleXMLRPCServer
 
-from gspread.utils import a1_to_rowcol
+from gspread.utils import a1_to_rowcol, fill_gaps
 from loguru import logger
 
 from hotelrates import wubook_api
 from hotelrates.adapters import sheets
+
+# The history, the journal and the sessions of the tests never go to the project folder.
+os.environ["DATA_DIR"] = tempfile.mkdtemp(prefix="hotelrates-tests-")
+os.environ["NICEGUI_STORAGE_PATH"] = os.path.join(os.environ["DATA_DIR"], "sessions")
+atexit.register(shutil.rmtree, os.environ["DATA_DIR"], ignore_errors=True)
 
 
 def night(offset):
@@ -45,7 +54,7 @@ class FakeWorksheet:
         return _without_trailing(rows, lambda row: not row)
 
     def get_all_values(self):
-        return [[str(value) for value in row] for row in self.grid]
+        return fill_gaps([[str(value) for value in row] for row in self.get()])
 
     def row_values(self, row):
         return _without_trailing(self.grid[row - 1], lambda value: value == "")
@@ -145,6 +154,13 @@ class FakeWubook:
             (first + timedelta(days=offset)).strftime("%d/%m/%Y")
             for offset in range((last - first).days + 1)
         ]
+
+
+@contextmanager
+def data_folder():
+    """An empty data folder inside `with`."""
+    with tempfile.TemporaryDirectory() as folder, patch.dict(os.environ, DATA_DIR=folder):
+        yield folder
 
 
 @contextmanager

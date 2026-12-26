@@ -24,11 +24,13 @@ dependencies = [
   "pyyaml",
   "python-dotenv",
   "beautifulsoup4",
-  "playwright>=1.45"
+  "playwright>=1.45",
+  "nicegui>=4.2"
 ]
 
 [project.scripts]
 hotelrates = "hotelrates.scheduler:main"
+hotelrates-ui = "hotelrates.ui.main:main"
 
 [tool.setuptools.packages.find]
 where = ["src"]

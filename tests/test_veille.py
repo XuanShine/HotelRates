@@ -29,7 +29,7 @@ class SheetTests(unittest.TestCase):
         self.before = [list(row) for row in self.feuille1.grid]
 
     def fetch(self, price):
-        return patch.object(veille_competitive, "fetch_price", return_value=price)
+        return patch.object(veille_competitive, "fetch_price", return_value=(price, "xotelo"))
 
     def test_a_failed_refresh_keeps_the_known_price(self):
         with self.fetch(0):
@@ -77,7 +77,8 @@ class SourceTests(unittest.TestCase):
             patch.object(veille_competitive, "_agoda_price", return_value=0),
             patch.object(veille_competitive, "_trip_price", return_value=95) as trip,
         ):
-            self.assertEqual(veille_competitive.fetch_price("IbisCannes", "g1-d2", night(0)), 95)
+            found = veille_competitive.fetch_price("IbisCannes", "g1-d2", night(0))
+            self.assertEqual(found, (95, "trip"))
         trip.assert_called_once()
 
     def test_xotelo_takes_the_lowest_full_price(self):

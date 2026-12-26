@@ -2,14 +2,42 @@ services:
   hotelrates:
     build: .
     image: hotelrates:latest
+    pull_policy: build  # sinon `docker compose up` relance l'ancienne image après un changement de code
     container_name: hotelrates
     restart: unless-stopped
     init: true  # récupère les processus Chromium terminés
+    logging: &logging
+      driver: json-file
+      options:
+        max-size: 10m
+        max-file: "5"
     env_file:
       - .env
     environment:
       TZ: Europe/Paris
       LOG_LEVEL: INFO
-      # Bornes du prix de vente envoyé à WuBook, en euros (valeurs par défaut)
-      # MIN_PRICE: 45
-      # MAX_PRICE: 600
+    volumes:
+      - ./data:/app/data  # historique des prix et journal : le dossier à sauvegarder
+
+  # Interface web : http://127.0.0.1:8080
+  ui:
+    build: .
+    image: hotelrates:latest
+    pull_policy: build
+    container_name: hotelrates-ui
+    command: python run_ui.py
+    restart: unless-stopped
+    logging: *logging
+    ports:
+      # UI_HOST=0.0.0.0 dans .env ouvre l'interface aux autres appareils du réseau
+      - "${UI_HOST:-127.0.0.1}:${UI_PORT:-8080}:8080"
+    environment:
+      TZ: Europe/Paris
+      UI_HOST: 0.0.0.0
+      # Repris de .env. L'interface n'a pas besoin des identifiants WuBook, elle ne les reçoit pas.
+      GOOGLE_SHEET_PRIVATE_KEY:
+      UI_PASSWORD:
+      MIN_PRICE:
+      MAX_PRICE:
+    volumes:
+      - ./data:/app/data:ro

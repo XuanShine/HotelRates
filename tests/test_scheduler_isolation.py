@@ -17,8 +17,8 @@ import requests
 import schedule
 from loguru import logger
 
-from fakes import FakeWorksheet, FakeWubook, captured_logs, night, use_worksheets
-from hotelrates import price, scheduler, wubook_api
+from fakes import FakeWorksheet, FakeWubook, captured_logs, data_folder, night, use_worksheets
+from hotelrates import history, price, scheduler, wubook_api
 from hotelrates.adapters import sheets
 
 
@@ -71,7 +71,7 @@ scheduler.run_due_jobs()
             capture_output=True, text=True, timeout=30,
         )
         self.assertEqual(result.returncode, 1, result.stderr)
-        self.assertIn("sleep stuck for 0.2 s", result.stdout)
+        self.assertIn("sleep... FAILED: stuck for 0.2 s", result.stdout)
 
     def test_unreachable_sheet_skips_the_run(self):
         error = requests.exceptions.ConnectTimeout("timed out")
@@ -110,6 +110,7 @@ class YieldRevenueTests(unittest.TestCase):
             [night(104), "", 32, 1, 3245, "", *competitors[:4], 4545, *competitors[5:]],
         ])
         self.wubook = FakeWubook(free_rooms=32)
+        self.folder = self.enterContext(data_folder())
         self.enterContext(use_worksheets(self.feuille1, Feuille2(self.feuille1)))
         self.enterContext(self.wubook)
 
@@ -121,6 +122,8 @@ class YieldRevenueTests(unittest.TestCase):
         self.assertEqual({day: value for (_, day), value in self.wubook.prices.items()}, expected)
         self.assertEqual(self.feuille1.column("Aroma"), expected | {night(101): ""})
         self.assertEqual(self.feuille1.column("Libre"), dict.fromkeys(expected, 32) | {night(101): 32})
+        sent = history.my_prices("key").dropna(subset="prix")
+        self.assertEqual(dict(zip(sent["nuit"].dt.strftime("%d/%m/%Y"), sent["prix"])), expected)
 
     def test_a_refusal_stops_the_cycle_and_is_logged(self):
         for method in ("fetch_rooms_values", "update_plan_prices"):
@@ -129,6 +132,7 @@ class YieldRevenueTests(unittest.TestCase):
                 scheduler.yield_revenue("key")
             self.assertTrue([line for line in logs if line.startswith("ERROR") and "Too many" in line])
             self.assertNotIn("INFO yield_revenue... DONE\n", logs)
+        self.assertTrue(history.my_prices("key").empty)
 
     def test_logs_never_show_the_wubook_credentials(self):
         self.wubook.refusals = {"acquire_token": [-1, "Wrong login"]}
@@ -137,9 +141,12 @@ class YieldRevenueTests(unittest.TestCase):
             scheduler.yield_revenue("key")
             logger.remove()
         logger.add(sys.stderr)
-        self.assertIn("Wrong login", output.getvalue())
-        for secret in (wubook_api.user, wubook_api.password, wubook_api.pkey):
-            self.assertNotIn(secret, output.getvalue())
+        journal = Path(self.folder, "automate.log").read_text(encoding="utf-8")
+        for text in (output.getvalue(), journal):
+            self.assertIn("yield_revenue... FAILED", text)
+            self.assertIn("Wrong login", text)
+            for secret in (wubook_api.user, wubook_api.password, wubook_api.pkey):
+                self.assertNotIn(secret, text)
 
 
 if __name__ == "__main__":

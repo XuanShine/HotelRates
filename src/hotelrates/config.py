@@ -18,6 +18,13 @@ def load_config(sheet_key):
     # config['value'] = config["value"].astype('object')
     return df
 
+def request_update(sheet_key):
+    """Coche update_go : l'automate relit cette case toutes les 2 minutes et met tout à jour."""
+    WORKSHEET = ss.open_worksheet(sheet_key, "config")
+    header, *lines = WORKSHEET.get_all_values()
+    row = [line[0] for line in lines].index("update_go") + 2
+    WORKSHEET.update_cell(row, header.index("value") + 1, True)
+
 def reset_update_go(config):
     config.loc["update_go", "value"] = False
 

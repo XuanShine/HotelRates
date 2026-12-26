@@ -143,3 +143,6 @@ npm-debug.log*
 
 # README and docs (if not needed in image)
 docs/
+
+# Historique des prix et journal : montés comme volume
+data/

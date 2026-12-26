@@ -1,39 +1,24 @@
 import datetime
-import functools
 import os
 import sys
 import threading
 import time
 
 import schedule
-import yaml
 
 from . import veille_competitive
 from . import internetPrice
 from . import dispo
 from . import price
 from . import config
+from . import history
+from . import journal
 from .adapters import sheets
-from .paths import REPO_ROOT
+from .clients import client_name, read_clients
 
 from loguru import logger
-C = os.path.abspath(os.path.dirname(__file__))
 
-# Configuration du fichier de log
-# logger.add(
-#     os.path.join(C, "logs", "hotelrates.log"),  # Chemin du fichier
-#     rotation="10 MB",          # Nouveau fichier quand il atteint 10 Mo
-#     retention="10 days",       # Supprime les logs vieux de plus de 10 jours
-#     level="INFO"               # Ne note pas les "DEBUG", seulement INFO et plus grave
-# )
 
-# logger.add(
-#     os.path.join(C, "logs", "hotelrates.log"),  # Chemin du fichier
-#     rotation="10 MB",          # Nouveau fichier quand il atteint 10 Mo
-#     retention="10 days",       # Supprime les logs vieux de plus de 10 jours
-#     level="DEBUG"               # Ne note pas les "DEBUG", seulement INFO et plus grave
-# )
-# Pour Docker
 def setup_logging():
     # 1. On supprime le handler par défaut (qui écrit sur stderr avec un format générique)
     logger.remove()
@@ -51,6 +36,9 @@ def setup_logging():
         diagnose=False  # Sinon une erreur WuBook affiche le mot de passe et la clé dans les logs
     )
 
+    # 4. Le même journal dans un fichier, pour l'interface
+    journal.write_to_file()
+
 
 # Une page web figée peut bloquer une tâche sans fin, et toutes les autres avec elle.
 # Au-delà de ce délai, le processus s'arrête et Docker le relance (restart: unless-stopped).
@@ -58,7 +46,7 @@ MAX_JOB_SECONDS = float(os.getenv("MAX_JOB_SECONDS", "3600"))
 
 
 def _stop_stuck_process(name):
-    logger.critical(f"{name} stuck for {MAX_JOB_SECONDS:g} s: stopping the process")
+    logger.critical(f"{name}... FAILED: stuck for {MAX_JOB_SECONDS:g} s, stopping the process")
     logger.complete()
     os._exit(1)
 
@@ -68,21 +56,25 @@ def run_threaded(job_func):
     job_thread = threading.Thread(target=job_func)
     job_thread.start()
 
+def _job_name(job_func):
+    """Nom d'une tâche dans le journal : « nom... », puis « nom... DONE » ou « nom... FAILED »."""
+    return getattr(job_func, "__name__", repr(job_func)).removeprefix("schedule_")
+
+
 # Decorator to catch errors
-# On va utiliser logger.catch
-# def catch_exceptions(job_func):
-#     @functools.wraps(job_func)
-#     def wrapper(*args, **kwargs):
-#         try:
-#             return job_func(*args, **kwargs)
-#         except Exception as e:
-#             import traceback
-#             logger.error(f"Error in {job_func.__name__}: {e}")
-#             traceback.print_exc() # Uncomment to see full error details
-#     return wrapper
+def catch_exceptions(job_func):
+    """Une erreur est notée dans le journal sans arrêter les autres tâches."""
+    return logger.catch(message=f"{_job_name(job_func)}... FAILED")(job_func)
 
 
-@logger.catch
+@catch_exceptions
+def start_history(sheet_key):
+    logger.info(f"start_history... (key: {sheet_key})")
+    df, trip_key = veille_competitive.load_df_and_concurrents(sheet_key)
+    saved = history.save_sheet_prices(df, trip_key)
+    logger.info(f"start_history... DONE ({saved} price(s) taken from the Sheet)")
+
+@catch_exceptions
 def schedule_fill_one_missing_price_random(sheet_key):
     logger.info(f"fill_one_missing_price_random... (key:{sheet_key})")
     df, trip_key = veille_competitive.load_df_and_concurrents(sheet_key)
@@ -90,7 +82,7 @@ def schedule_fill_one_missing_price_random(sheet_key):
     sheets.export_values(sheet_key, prices)
     logger.info("fill_one_missing_price_random... DONE")
     
-@logger.catch
+@catch_exceptions
 def schedule_fill_one_missing_price(sheet_key):
     logger.info(f"fill_one_missing_price... (key:{sheet_key})")
     df, trip_key = veille_competitive.load_df_and_concurrents(sheet_key)
@@ -98,14 +90,14 @@ def schedule_fill_one_missing_price(sheet_key):
     sheets.export_values(sheet_key, prices)
     logger.info("fill_one_missing_price... DONE")
 
-@logger.catch
+@catch_exceptions
 def schedule_find_price_today(sheet_key):
     logger.info(f"find_price_today... (key: {sheet_key})")
     _, trip_key = veille_competitive.load_df_and_concurrents(sheet_key)
     sheets.export_values(sheet_key, veille_competitive.find_price(trip_key))
     logger.info("find_price_today... DONE")
 
-@logger.catch
+@catch_exceptions
 def schedule_update_random_price(sheet_key, days):
     logger.info(f"update_random_price... (key:{sheet_key}, days:{days})")
     df, trip_key = veille_competitive.load_df_and_concurrents(sheet_key)
@@ -114,7 +106,7 @@ def schedule_update_random_price(sheet_key, days):
     logger.info("update_random_price... DONE")
 
 
-@logger.catch
+@catch_exceptions
 def yield_revenue(sheet_key):
     # TODO
     logger.info(f"yield_revenue... (key: {sheet_key})")
@@ -128,10 +120,11 @@ def yield_revenue(sheet_key):
     
     # Mise à jour des prix sur ChannelManager
     upload_price(sheet_key)
+    history.save_my_prices(client_name(sheet_key), df)
     logger.info("yield_revenue... DONE")
 
 
-# Sans @logger.catch, comme upload_price : un échec doit arrêter yield_revenue.
+# Sans @catch_exceptions, comme upload_price : un échec doit arrêter yield_revenue.
 def get_disponibilite(sheet_key):
     # TODO
     logger.info(f"get_disponibilite... (key: {sheet_key})")
@@ -149,7 +142,7 @@ def upload_price(sheet_key):
     internetPrice.upload_prices_df(df)
     logger.info("upload_price... DONE")
     
-@logger.catch
+@catch_exceptions
 def watch_config(sheet_key, data_client):
     try:
         config_data = config.load_config(sheet_key)
@@ -169,7 +162,7 @@ def watch_config(sheet_key, data_client):
         config.export_config(sheet_key, config_data)
         logger.info("UPDATE_GO... DONE")
 
-@logger.catch
+@catch_exceptions
 def cleanup(sheet_key):
     # TODO: rajouter des dates
     logger.info(f"cleanup... (key: {sheet_key})")
@@ -180,11 +173,9 @@ def cleanup(sheet_key):
 
 
 def load_clients():
-    YAML_CLIENTS = os.path.join(REPO_ROOT, 'clients.yml')
-    with open(YAML_CLIENTS, "r") as f_in:
-        CLIENTS = yaml.safe_load(f_in)
-    for name, data_client in CLIENTS.items():
+    for data_client in read_clients().values():
         if data_client.get("veille"):
+            start_history(data_client["key"])
             schedule.every(7).to(13).minutes.do(schedule_fill_one_missing_price_random, data_client["key"])
             schedule.every().day.at("01:10").do(schedule_find_price_today, data_client["key"])
             schedule.every(10).minutes.do(
@@ -203,7 +194,7 @@ def run_due_jobs():
     """Run every due job. One failure is logged and rescheduled; the rest still run."""
     due = [job for job in schedule.jobs if job.should_run]
     for job in sorted(due):
-        name = getattr(job.job_func, "__name__", repr(job.job_func))
+        name = _job_name(job.job_func)
         alarm = threading.Timer(MAX_JOB_SECONDS, _stop_stuck_process, [name])
         alarm.daemon = True
         alarm.start()
