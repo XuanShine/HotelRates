@@ -107,6 +107,47 @@ class HistoryTests(unittest.TestCase):
         with self.assertRaisesRegex(sqlite3.OperationalError, "readonly"):
             db.execute("DELETE FROM prix_concurrents")
 
+    def test_prices_by_adults_keeps_last_reading_and_merges_competitors_for_two_adults(self):
+        with at("2026-12-26 08:00:00"):
+            history.save_prices_by_adults(day(0), [("Aroma", 1, 70), ("LaPoste", 1, 65), ("Aroma", 2, 85), ("LaPoste", 3, 120)])
+            history.save_competitor_price(day(0), "LaPoste", 75, "agoda")
+        with at("2026-12-26 12:00:00"):
+            history.save_prices_by_adults(day(0), [("Aroma", 1, 72), ("LaPoste", 1, None)])
+            history.save_competitor_price(day(0), "LaPoste", 78, "xotelo")
+
+        one = history.prices_by_adults(1, day(0), day(2)).set_index("hotel")
+        self.assertEqual(one.loc["Aroma", "prix"], 72)
+        self.assertEqual(one.loc["Aroma", "releve_le"], pd.Timestamp("2026-12-26 12:00:00"))
+        self.assertTrue(pd.isna(one.loc["LaPoste", "prix"]))
+        self.assertEqual(one.loc["LaPoste", "source"], "xotelo")
+
+        two = history.prices_by_adults(2, day(0), day(2)).set_index("hotel")
+        self.assertEqual(set(two.index), {"Aroma", "LaPoste"})
+        self.assertEqual((two.loc["Aroma", "prix"], two.loc["LaPoste", "prix"]), (85, 78))
+        self.assertEqual(two.loc["LaPoste", "source"], "xotelo")
+
+        three = history.prices_by_adults(3, day(0), day(2)).set_index("hotel")
+        self.assertEqual(list(three.index), ["LaPoste"])
+        self.assertEqual(three.loc["LaPoste", "prix"], 120)
+        self.assertTrue(history.prices_by_adults(4, day(0), day(2)).empty)
+
+    def test_next_night_by_adults_picks_unseen_nearest_then_oldest(self):
+        self.assertEqual(history.next_night_by_adults(3), day(0))
+        with at("2026-12-26 10:00:00"):
+            history.save_prices_by_adults(day(0), [("Aroma", 1, 70)])
+        self.assertEqual(history.next_night_by_adults(3), day(1))
+        with at("2026-12-26 09:00:00"):
+            history.save_prices_by_adults(day(1), [("Aroma", 1, 71)])
+        with at("2026-12-26 11:00:00"):
+            history.save_prices_by_adults(day(2), [("Aroma", 1, 72)])
+        self.assertEqual(history.next_night_by_adults(3), day(1))  # oldest reading
+
+    def test_summary_and_export_ignore_prices_by_adults(self):
+        history.save_prices_by_adults(day(0), [("Aroma", 1, 70), ("LaPoste", 3, 110)])
+        self.assertEqual(history.summary()["count"], 0)
+        self.assertEqual(history.summary()["hotels"], [])
+        self.assertEqual(history.export_csv(), "concurrent;date_sejour;prix;date_releve;source\r\n")
+
 
 class RecordingTests(unittest.TestCase):
     """What the scheduler records on its own."""

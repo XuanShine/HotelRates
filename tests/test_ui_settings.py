@@ -15,17 +15,18 @@ from hotelrates.ui import data, settings
 from hotelrates.ui.formats import NBSP
 
 BELLAUDIERE = {
-    "name": "Hotel Bellaudiere", "etoiles": 2, "chambres": 14.0, "note_booking": 8.3, "note_google": 4.4,
+    "name": "Hotel Bellaudiere", "ville": "Grasse", "etoiles": 2, "chambres": 14.0, "note_booking": 8.3, "note_google": 4.4,
     "id_tripadvisor": "g187224-d219924", "url_expedia": None, "concurrent": True,
 }
 F1 = {
-    "name": " F1 Villeneuve-Loubet ", "short": "F1Villeneuve", "etoiles": None, "chambres": None, "note_booking": None, "note_google": None,
+    "name": " F1 Villeneuve-Loubet ", "ville": " Villeneuve-Loubet ", "short": "F1Villeneuve", "etoiles": None, "chambres": None,
+    "note_booking": None, "note_google": None,
     "id_tripadvisor": "https://www.tripadvisor.fr/Hotel_Review-g187247-d507525-Reviews-F1_Villeneuve-Loubet.html", "url_expedia": "",
     "concurrent": False,
 }
 OTHER = {
-    "jours_suivis": 60.0, "minutes_releve": 15.0, "minutes_prix_manquant": 20.0, "heure_ce_soir": "02:30", "minutes_calcul": 30.0,
-    "prix_min": 49.5, "prix_max": 500.0,
+    "jours_suivis": 60.0, "minutes_releve": 15.0, "minutes_prix_manquant": 20.0, "minutes_adultes": 45.0,
+    "heure_ce_soir": "02:30", "minutes_calcul": 30.0, "prix_min": 49.5, "prix_max": 500.0,
 }
 
 
@@ -52,9 +53,9 @@ class SettingsPagesTests(unittest.TestCase):
         return refusal.exception.fields or str(refusal.exception)
 
     def test_a_hotel_is_changed(self):
-        settings.save_hotel("bellaudiere", BELLAUDIERE | {"etoiles": 0, "chambres": None, "note_booking": 8.5, "concurrent": False})
+        settings.save_hotel("bellaudiere", BELLAUDIERE | {"ville": "Grasse Centre", "etoiles": 0, "chambres": None, "note_booking": 8.5, "concurrent": False})
         hotel = self.hotels()["bellaudiere"]
-        self.assertEqual((hotel.etoiles, hotel.chambres, hotel.note_booking, hotel.concurrent), (0, None, 8.5, False))
+        self.assertEqual((hotel.ville, hotel.etoiles, hotel.chambres, hotel.note_booking, hotel.concurrent), ("Grasse Centre", 0, None, 8.5, False))
         self.assertEqual((hotel.short, hotel.name, hotel.url_expedia), ("Bellaudiere", "Hotel Bellaudiere", None))
         self.assertNotIn("Bellaudiere", database.competitors())
 
@@ -66,10 +67,11 @@ class SettingsPagesTests(unittest.TestCase):
 
     def test_wrong_values_are_told_field_by_field(self):
         wrong = self.refused(settings.save_hotel, "bellaudiere", BELLAUDIERE | {
-            "name": " ", "etoiles": 6, "chambres": 12.5, "note_booking": 8.35, "note_google": 8.4,
+            "name": " ", "ville": " ", "etoiles": 6, "chambres": 12.5, "note_booking": 8.35, "note_google": 8.4,
             "id_tripadvisor": "bellaudiere", "url_expedia": "javascript:alert(1)",
         })
-        self.assertEqual(set(wrong), {"name", "etoiles", "chambres", "note_booking", "note_google", "id_tripadvisor", "url_expedia"})
+        self.assertEqual(set(wrong), {"name", "ville", "etoiles", "chambres", "note_booking", "note_google", "id_tripadvisor", "url_expedia"})
+        self.assertEqual(wrong["ville"], "À remplir")
         self.assertEqual(wrong["note_google"], "Nombre entre 0 et 5, une décimale au plus")
         self.assertEqual(wrong["chambres"], f"Nombre entier entre 1 et 2{NBSP}000")
         wrong = self.refused(settings.save_hotel, "bellaudiere", BELLAUDIERE | {"id_tripadvisor": "g1380878-d2184159"})
@@ -78,7 +80,8 @@ class SettingsPagesTests(unittest.TestCase):
     def test_a_hotel_is_added(self):
         settings.add_hotel("key", F1)
         hotel = self.hotels()["f1villeneuve"]
-        self.assertEqual((hotel.name, hotel.short, hotel.concurrent, hotel.mon_hotel), ("F1 Villeneuve-Loubet", "F1Villeneuve", False, False))
+        self.assertEqual((hotel.name, hotel.ville, hotel.short, hotel.concurrent, hotel.mon_hotel),
+                         ("F1 Villeneuve-Loubet", "Villeneuve-Loubet", "F1Villeneuve", False, False))
         self.assertEqual(database.followed()["F1Villeneuve"], "g187247-d507525")
 
     def test_the_column_of_a_new_hotel_must_be_free(self):
@@ -116,8 +119,11 @@ class SettingsPagesTests(unittest.TestCase):
         settings.save_settings(OTHER)
         self.assertEqual(database.read_settings(), Settings(**OTHER))
         self.assertIsInstance(database.read_settings().minutes_calcul, int)
-        wrong = self.refused(settings.save_settings, OTHER | {"minutes_calcul": 4, "minutes_releve": None, "heure_ce_soir": "", "jours_suivis": 400})
-        self.assertEqual(set(wrong), {"minutes_calcul", "minutes_releve", "heure_ce_soir", "jours_suivis"})
+        self.assertIsInstance(database.read_settings().minutes_adultes, int)
+        wrong = self.refused(settings.save_settings, OTHER | {
+            "minutes_calcul": 4, "minutes_releve": None, "minutes_adultes": 4, "heure_ce_soir": "", "jours_suivis": 400,
+        })
+        self.assertEqual(set(wrong), {"minutes_calcul", "minutes_releve", "minutes_adultes", "heure_ce_soir", "jours_suivis"})
         self.assertEqual(self.refused(settings.save_settings, OTHER | {"prix_min": 500}), {"prix_max": "Doit dépasser le prix minimum"})
 
     @unittest.skipIf(os.geteuid() == 0, "root writes everywhere")

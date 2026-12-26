@@ -12,16 +12,22 @@ os.environ.setdefault("NICEGUI_STORAGE_PATH", _sessions.name)  # lu à l'import 
 
 from nicegui import app, ui
 
-from . import auth, automation_page, history_page, prices_page, settings_page, theme
+from ..database import fill_database
+from ..models import ADULTS
+from . import adults_page, auth, automation_page, history_page, prices_page, settings_page, theme
 
 
 def main():
     logger.remove()
     logger.add(sys.stdout, diagnose=False)  # sinon une erreur Google affiche la clé dans les logs
+    # L'interface peut démarrer avant l'automate : sans cette migration, lire une base sans colonne ville afficherait first_hotels().
+    fill_database()
     theme.setup()
     app.add_middleware(auth.PasswordMiddleware)
     ui.page("/login")(auth.page)
     ui.page("/")(prices_page.page)
+    for adults in ADULTS:
+        ui.page(f"/adultes/{adults}")(adults_page.page_for(adults))
     ui.page("/historique")(history_page.page)
     ui.page("/automate")(automation_page.page)
     ui.page("/parametres/hotel")(settings_page.my_hotel_page)

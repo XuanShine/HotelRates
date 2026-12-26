@@ -85,13 +85,13 @@ _minutes = _number(5, 1440, required=True)  # moins de 5 minutes approcherait de
 _price = _number(10, 2000, decimals=2, required=True)
 
 HOTEL = {
-    "name": _text, "short": _column, "concurrent": bool, "id_tripadvisor": _tripadvisor, "url_expedia": _url,
+    "name": _text, "ville": _text, "short": _column, "concurrent": bool, "id_tripadvisor": _tripadvisor, "url_expedia": _url,
     "etoiles": _number(0, 5), "chambres": _number(1, 2000),
     "note_booking": _number(0, 10, decimals=1), "note_google": _number(0, 5, decimals=1),
 }
 SETTINGS = {
     "jours_suivis": _number(1, 365, required=True), "minutes_releve": _minutes, "minutes_prix_manquant": _minutes,
-    "heure_ce_soir": _time, "minutes_calcul": _minutes, "prix_min": _price, "prix_max": _price,
+    "minutes_adultes": _minutes, "heure_ce_soir": _time, "minutes_calcul": _minutes, "prix_min": _price, "prix_max": _price,
 }
 
 

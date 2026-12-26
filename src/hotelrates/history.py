@@ -13,31 +13,8 @@ import pandas as pd
 from loguru import logger
 
 from .limits import outliers, price_bounds
+from .models import SCHEMA
 from .paths import db_path
-
-SCHEMA = """
-BEGIN;
-CREATE TABLE IF NOT EXISTS prix_concurrents (
-    releve_le TEXT NOT NULL,  -- 2026-12-26 15:30:00
-    nuit      TEXT NOT NULL,  -- 2027-05-12
-    hotel     TEXT NOT NULL,  -- colonne du Sheet : LaPoste, IbisCannes...
-    prix      REAL NOT NULL,  -- euros
-    source    TEXT NOT NULL   -- direct, xotelo, agoda, trip, ou sheet (repris du Google Sheet)
-);
-CREATE INDEX IF NOT EXISTS prix_concurrents_par_nuit ON prix_concurrents (nuit, hotel, releve_le);
-CREATE TABLE IF NOT EXISTS mes_prix (
-    releve_le TEXT NOT NULL,
-    nuit      TEXT NOT NULL,
-    hotel     TEXT NOT NULL,  -- nom dans clients.yml
-    prix      REAL,           -- prix envoyé à WuBook, en euros
-    libre     INTEGER,        -- chambres libres
-    dispo     INTEGER,        -- chambres en tout
-    maj       TEXT,           -- colonne maj du Sheet
-    evenement TEXT            -- colonne Evenement du Sheet
-);
-CREATE INDEX IF NOT EXISTS mes_prix_par_nuit ON mes_prix (nuit, hotel, releve_le);
-COMMIT;
-"""
 
 
 def _now():
@@ -96,6 +73,17 @@ def _my_rows(hotel, df, read_at):
 @never_blocks
 def save_competitor_price(night, hotel, price, source):
     return _save(prix_concurrents=[(_now(), _day(night), hotel, float(price), source)])
+
+
+@never_blocks
+def save_prices_by_adults(night, readings):
+    """`readings` : [(colonne du Sheet, adultes, prix)] relevés sur Xotelo. Prix None : aucune offre."""
+    read_at, day = _now(), _day(night)
+    rows = [
+        (read_at, day, hotel, int(adults), None if price is None else float(price), "xotelo")
+        for hotel, adults, price in readings
+    ]
+    return _save(prix_par_adultes=rows)
 
 
 @never_blocks
@@ -181,6 +169,35 @@ def competitor_prices(first=None, last=None, hotel=None):
 def my_prices(hotel, first=None, last=None):
     """Comme competitor_prices, pour l'hôtel `hotel` de clients.yml."""
     return _read("mes_prix", first, last, hotel)
+
+
+def next_night_by_adults(days):
+    """Nuit à relever parmi les `days` prochaines : la première jamais relevée, sinon la plus anciennement relevée."""
+    today = pd.Timestamp.now().normalize()
+    nights = pd.date_range(today, periods=max(1, int(days)))
+    with closing(_connect_to_read()) as db:
+        last = dict(db.execute(
+            "SELECT nuit, MAX(releve_le) FROM prix_par_adultes WHERE nuit BETWEEN ? AND ? GROUP BY nuit",
+            (_day(nights[0]), _day(nights[-1])),
+        ))
+    return min(nights, key=lambda night: last.get(_day(night), ""))
+
+
+def prices_by_adults(adults, first, last):
+    """Dernier relevé de chaque nuit et de chaque hôtel : nuit, hotel, prix, source, releve_le. Prix vide : aucune offre."""
+    first_day, last_day = _day(first), _day(last)
+    subquery = "SELECT nuit, hotel, prix, source, releve_le FROM prix_par_adultes WHERE adultes = ? AND nuit BETWEEN ? AND ?"
+    params = [int(adults), first_day, last_day]
+    if int(adults) == 2:
+        subquery += " UNION ALL SELECT nuit, hotel, prix, source, releve_le FROM prix_concurrents WHERE nuit BETWEEN ? AND ?"
+        params += [first_day, last_day]
+    with closing(_connect_to_read()) as db:
+        return pd.read_sql_query(
+            f"SELECT nuit, hotel, prix, source, MAX(releve_le) AS releve_le FROM ({subquery}) GROUP BY nuit, hotel",
+            db,
+            params=params,
+            parse_dates={"releve_le": "%Y-%m-%d %H:%M:%S", "nuit": "%Y-%m-%d"},
+        )
 
 
 def summary():

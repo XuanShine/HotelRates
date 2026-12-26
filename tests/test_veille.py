@@ -8,10 +8,11 @@ import httpx
 
 sys.path[:0] = [str(Path(__file__).resolve().parents[1] / "src"), str(Path(__file__).parent)]
 
-from fakes import FakeWorksheet, night, use_hotels, use_worksheets
-from hotelrates import scheduler, veille_competitive
-from hotelrates.scraper import xotelo
-from hotelrates.scraper.scrape_trip_grasse import parse_euros
+from fakes import FakeWorksheet, captured_logs, data_folder, night, use_hotels, use_worksheets
+from hotelrates import database, history, scheduler, veille_competitive
+from hotelrates.models import Hotel
+from hotelrates.scraper import scrape_agoda, scrape_trip, xotelo
+from hotelrates.scraper.scrape_trip import parse_euros
 
 HOTELS = {"LaPoste": "g1-d1", "IbisCannes": "g1-d2", "IbisMouans": "g1-d3"}
 
@@ -69,6 +70,9 @@ class SheetTests(unittest.TestCase):
 
 
 class SourceTests(unittest.TestCase):
+    def setUp(self):
+        self.enterContext(data_folder())
+
     def test_an_absurd_price_falls_back_to_the_next_source(self):
         with (
             patch.object(xotelo, "cost", return_value=4545),
@@ -79,16 +83,146 @@ class SourceTests(unittest.TestCase):
             self.assertEqual(found, (95, "trip"))
         trip.assert_called_once()
 
-    def test_xotelo_takes_the_lowest_full_price(self):
-        def cost(payload):
-            transport = httpx.MockTransport(lambda request: httpx.Response(200, json=payload))
-            with patch.object(xotelo, "r", httpx.Client(transport=transport)):
-                return xotelo.cost("g1-d1", veille_competitive.date(2027, 5, 12))
+    def test_agoda_and_trip_receive_hotel_name_and_ville(self):
+        day = veille_competitive.date(2027, 5, 12)
+        with (
+            patch.object(xotelo, "cost", return_value=0),
+            patch.object(scrape_agoda, "hotel_price", return_value=None) as agoda,
+            patch.object(scrape_trip, "hotel_price", return_value=scrape_trip.HotelPrice("Hôtel de La Poste", "", 79)) as trip,
+        ):
+            self.assertEqual(veille_competitive.fetch_price("LaPoste", "g1380878-d2184159", day), (79, "trip"))
+        agoda.assert_called_once_with("Hotel de la Poste", "Peymeinade", day, headless=True)
+        trip.assert_called_once_with("Hotel de la Poste", "Peymeinade", day)
 
+    def test_added_hotel_with_ville_is_searched_on_agoda(self):
+        day = veille_competitive.date(2027, 5, 12)
+        with database.open_session() as session:
+            session.add(Hotel(id="mimosas", name="Hôtel des Mimosas", ville="Grasse", short="Mimosas", id_tripadvisor="g187224-d1"))
+        with (
+            patch.object(xotelo, "cost", return_value=0),
+            patch.object(scrape_agoda, "hotel_price", return_value=scrape_agoda.HotelPrice("Hôtel des Mimosas", "Grasse", 88)) as agoda,
+            patch.object(scrape_trip, "hotel_price") as trip,
+        ):
+            self.assertEqual(veille_competitive.fetch_price("Mimosas", "g187224-d1", day), (88, "agoda"))
+        agoda.assert_called_once_with("Hôtel des Mimosas", "Grasse", day, headless=True)
+        trip.assert_not_called()
+
+    def test_hotel_without_ville_skips_agoda_and_trip(self):
+        day = veille_competitive.date(2027, 5, 12)
+        with database.open_session() as session:
+            session.add(Hotel(id="f1", name="F1", short="F1", id_tripadvisor="g187247-d507525"))
+        with (
+            patch.object(xotelo, "cost", return_value=0),
+            patch.object(scrape_agoda, "hotel_price") as agoda,
+            patch.object(scrape_trip, "hotel_price") as trip,
+        ):
+            self.assertEqual(veille_competitive.fetch_price("F1", "g187247-d507525", day), (0, None))
+            self.assertEqual(veille_competitive.fetch_price("Inconnu", "g0-d0", day), (0, None))
+        agoda.assert_not_called()
+        trip.assert_not_called()
+
+    def test_xotelo_takes_the_lowest_full_price(self):
+        seen = []
+
+        def run_with(payload, status=200):
+            def handler(request):
+                seen.append(dict(request.url.params))
+                return httpx.Response(status, json=payload)
+
+            return patch.object(xotelo, "r", httpx.Client(transport=httpx.MockTransport(handler)))
+
+        day = veille_competitive.date(2027, 5, 12)
         rates = [{"rate": None}, {"rate": 80, "tax": 10}, {"rate": 85, "tax": None}, {"rate": 0}]
-        self.assertEqual(cost({"result": {"rates": rates}}), 85)
-        self.assertEqual(cost({"result": {"rates": []}}), 0)
-        self.assertEqual(cost({"error": "unknown hotel", "result": None}), 0)
+        with run_with({"result": {"rates": rates}}):
+            self.assertEqual(xotelo.cost("g1-d1", day), 85)
+            self.assertEqual(xotelo.lowest_price("g1-d1", day, adults=3), 85)
+        self.assertEqual([params["adults"] for params in seen], ["2", "3"])
+
+        with run_with({"result": {"rates": []}}):
+            self.assertEqual(xotelo.cost("g1-d1", day), 0)
+            self.assertIsNone(xotelo.lowest_price("g1-d1", day, adults=1))
+
+        with run_with({"error": "unknown hotel", "result": None}):
+            self.assertEqual(xotelo.cost("g1-d1", day), 0)
+            with self.assertRaises(TypeError):
+                xotelo.lowest_price("g1-d1", day, adults=4)
+
+        with run_with({"error": "down"}, status=500):
+            self.assertEqual(xotelo.cost("g1-d1", day), 0)
+            with self.assertRaises(httpx.HTTPStatusError):
+                xotelo.lowest_price("g1-d1", day, adults=2)
+
+    def test_update_prices_by_adults_reads_four_for_mine_and_three_for_others(self):
+        hotels = [
+            Hotel(id="aroma", name="Hotel Panorama", short="Aroma", id_tripadvisor="g1-d0", mon_hotel=True),
+            Hotel(id="laposte", name="Hotel de la Poste", short="LaPoste", id_tripadvisor="g1-d1", concurrent=True),
+            Hotel(id="esprit", name="Esprit", short="Esprit", id_tripadvisor="g1-d2", concurrent=False),
+        ]
+        calls = []
+
+        def fake_lowest(key, night, adults=2):
+            calls.append((key, adults))
+            if key == "g1-d1" and adults == 3:
+                return 2500  # absurd, must be skipped
+            if key == "g1-d2" and adults == 4:
+                return None  # no offer, must be saved as NULL
+            return 50 + adults * 10
+
+        with (
+            patch.object(database, "first_hotels", lambda: hotels),
+            patch.object(xotelo, "lowest_price", side_effect=fake_lowest),
+        ):
+            chosen_night, count = veille_competitive.update_prices_by_adults(30)
+
+        self.assertEqual(count, 9)  # 4 for Aroma + 2 for LaPoste (3 skipped) + 3 for Esprit (4 is None)
+        self.assertEqual(sorted(calls), [
+            ("g1-d0", 1), ("g1-d0", 2), ("g1-d0", 3), ("g1-d0", 4),
+            ("g1-d1", 1), ("g1-d1", 3), ("g1-d1", 4),
+            ("g1-d2", 1), ("g1-d2", 3), ("g1-d2", 4),
+        ])
+        for adults, expected in (
+            (1, {"Aroma": 60.0, "LaPoste": 60.0, "Esprit": 60.0}),
+            (2, {"Aroma": 70.0}),
+            (3, {"Aroma": 80.0, "Esprit": 80.0}),
+        ):
+            found = history.prices_by_adults(adults, chosen_night, chosen_night).set_index("hotel")["prix"].to_dict()
+            self.assertEqual(found, expected)
+        four = history.prices_by_adults(4, chosen_night, chosen_night).set_index("hotel")
+        self.assertEqual(four.loc["Aroma", "prix"], 90.0)
+        self.assertTrue(four["prix"].isna().loc["Esprit"])
+
+    def test_update_prices_by_adults_tolerates_one_failing_hotel_and_raises_if_all_fail(self):
+        hotels = [
+            Hotel(id="aroma", name="Hotel Panorama", short="Aroma", id_tripadvisor="g1-d0", mon_hotel=True),
+            Hotel(id="laposte", name="Hotel de la Poste", short="LaPoste", id_tripadvisor="g1-d1", concurrent=True),
+        ]
+
+        def one_fails(key, night, adults=2):
+            if key == "g1-d1" and adults == 3:
+                raise ConnectionError("xotelo coupé")
+            return 70 + adults
+
+        with (
+            patch.object(database, "first_hotels", lambda: hotels),
+            patch.object(xotelo, "lowest_price", side_effect=one_fails),
+            captured_logs() as logs,
+        ):
+            chosen_night, count = veille_competitive.update_prices_by_adults(10)
+        self.assertEqual(count, 5)  # 4 for Aroma + 1 (adults=1) kept for LaPoste before error on 3
+        self.assertTrue(any("LaPoste" in line for line in logs), logs)
+        self.assertEqual(set(history.prices_by_adults(1, chosen_night, chosen_night)["hotel"]), {"Aroma", "LaPoste"})
+        self.assertEqual(set(history.prices_by_adults(4, chosen_night, chosen_night)["hotel"]), {"Aroma"})
+
+        with (
+            patch.object(database, "first_hotels", lambda: hotels),
+            patch.object(xotelo, "lowest_price", side_effect=ConnectionError("tout coupé")),
+            captured_logs(),
+            self.assertRaisesRegex(RuntimeError, "aucun hôtel"),
+        ):
+            veille_competitive.update_prices_by_adults(10)
+        # Next night (day+1) was picked and nothing was saved for it.
+        next_night = chosen_night + veille_competitive.pd.Timedelta(days=1)
+        self.assertTrue(history.prices_by_adults(1, next_night, next_night).empty)
 
     def test_trip_amounts(self):
         amounts = {"177 €": 177, "1\u202f234 €": 1234, "89,50\xa0€": 89.5, "1.234 €": None, "Complet": None, "": None}

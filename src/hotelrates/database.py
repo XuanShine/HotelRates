@@ -4,15 +4,16 @@ La base fait foi. first_hotels() et first_settings() ne servent qu'à remplir un
 les modifier ensuite ne change rien à une base déjà remplie.
 """
 import os
-from contextlib import contextmanager
+import sqlite3
+from contextlib import closing, contextmanager
 
 from dotenv import load_dotenv
 from loguru import logger
-from sqlalchemy import URL, inspect, text
+from sqlalchemy import URL, event, inspect, text
 from sqlalchemy.exc import DBAPIError
 from sqlmodel import Session, SQLModel, create_engine, select
 
-from .models import Hotel, Settings
+from .models import SCHEMA, Hotel, Settings
 from .paths import db_path
 
 load_dotenv()
@@ -32,35 +33,65 @@ def first_hotels():
     et Hotel de la Poste n'y sont pas.
     """
     return [
-        Hotel(id="panorama", name="Hotel Panorama", short="Aroma", id_tripadvisor="g187224-d219923",
+        Hotel(id="panorama", name="Hotel Panorama", ville="Grasse", short="Aroma", id_tripadvisor="g187224-d219923",
               mon_hotel=True, chambres=32, note_booking=7.2, note_google=3.2),
-        Hotel(id="laposte", name="Hotel de la Poste", short="LaPoste", id_tripadvisor="g1380878-d2184159",
+        Hotel(id="laposte", name="Hotel de la Poste", ville="Peymeinade", short="LaPoste", id_tripadvisor="g1380878-d2184159",
               concurrent=True, chambres=13, note_booking=7.2, note_google=3.8),
         # Son site est passé d'Octorate à Reservit : direct="scrape_casabella" ne trouve plus de prix.
-        Hotel(id="casabella", name="Hotel Casabella", short="Casabella", id_tripadvisor="g666506-d6869362",
+        Hotel(id="casabella", name="Hotel Casabella", ville="Mouans-Sartoux", short="Casabella", id_tripadvisor="g666506-d6869362",
               concurrent=True, etoiles=3, chambres=20, note_booking=8.7, note_google=4.5),
-        Hotel(id="bestwestern", name="Best Western Grasse", short="BestWestern", id_tripadvisor="g187224-d248537",
+        Hotel(id="bestwestern", name="Best Western Grasse", ville="Grasse", short="BestWestern", id_tripadvisor="g187224-d248537",
               concurrent=True, etoiles=4, chambres=64, note_booking=8.2, note_google=4.1),
-        Hotel(id="bnbmouans", name="BnB Hotel Mouans Sartoux", short="BnBMouans", id_tripadvisor="g666506-d1071475",
+        Hotel(id="bnbmouans", name="BnB Hotel Mouans Sartoux", ville="Mouans-Sartoux", short="BnBMouans", id_tripadvisor="g666506-d1071475",
               concurrent=True, etoiles=2, chambres=92, note_booking=7.7, note_google=3.4),
-        Hotel(id="ibisbudgetcannes", name="Ibis Budget Cannes Centre", short="IbisCannes", id_tripadvisor="g187221-d584620",
+        Hotel(id="ibisbudgetcannes", name="Ibis Budget Cannes Centre", ville="Cannes", short="IbisCannes", id_tripadvisor="g187221-d584620",
               concurrent=True, etoiles=2, chambres=102, note_booking=7.3, note_google=3.7),
-        Hotel(id="ibismouans", name="Ibis Mouans Sartoux", short="IbisMouans", id_tripadvisor="g666506-d1200941",
+        Hotel(id="ibismouans", name="Ibis Mouans Sartoux", ville="Mouans-Sartoux", short="IbisMouans", id_tripadvisor="g666506-d1200941",
               concurrent=True, etoiles=3, chambres=70, note_booking=7.9, note_google=4.1),
-        Hotel(id="bellaudiere", name="Hotel Bellaudiere", short="Bellaudiere", id_tripadvisor="g187224-d219924",
+        Hotel(id="bellaudiere", name="Hotel Bellaudiere", ville="Grasse", short="Bellaudiere", id_tripadvisor="g187224-d219924",
               concurrent=True, etoiles=2, chambres=14, note_booking=8.3, note_google=4.4),
-        Hotel(id="espritdazur", name="Hotel Esprit d'Azur Nice", short="EspritDAzur", id_tripadvisor="g187234-d197206",
+        Hotel(id="espritdazur", name="Hotel Esprit d'Azur Nice", ville="Nice", short="EspritDAzur", id_tripadvisor="g187234-d197206",
               concurrent=False, etoiles=3, chambres=37, note_booking=8.9, note_google=4.5),
     ]
+
+
+def _open_to_write():
+    """La base, ouverte en écriture. Chaque transaction la réserve dès son début : l'automate et l'interface,
+    qui démarrent ensemble, passent l'un après l'autre.
+    """
+    engine = create_engine(URL.create("sqlite", database=str(db_path())), connect_args={"timeout": 30})
+    # sqlite3 n'ouvre pas de transaction avant CREATE ou ALTER TABLE : c'est SQLAlchemy qui s'en charge.
+    event.listen(engine, "connect", lambda connection, _: setattr(connection, "isolation_level", None))
+    event.listen(engine, "begin", lambda connection: connection.exec_driver_sql("BEGIN IMMEDIATE"))
+    return engine
+
+
+def _upgrade(connection):
+    """Ajoute à une base plus ancienne les colonnes que create_all n'ajoute pas."""
+    def lacks(table, column):
+        return column not in {found["name"] for found in inspect(connection).get_columns(table)}
+
+    if lacks("hotel", "ville"):
+        connection.execute(text("ALTER TABLE hotel ADD COLUMN ville VARCHAR"))
+        connection.execute(
+            text("UPDATE hotel SET ville = :ville WHERE id_tripadvisor = :id_tripadvisor"),
+            [{"ville": hotel.ville, "id_tripadvisor": hotel.id_tripadvisor} for hotel in first_hotels()],
+        )
+    if lacks("reglages", "minutes_adultes"):
+        connection.execute(text("ALTER TABLE reglages ADD COLUMN minutes_adultes INTEGER NOT NULL DEFAULT 30"))
 
 
 @contextmanager
 def open_session():
     """Session SQLModel pour modifier la base, enregistrée à la sortie du `with` s'il n'y a pas d'erreur."""
     db_path().parent.mkdir(parents=True, exist_ok=True)
-    engine = create_engine(URL.create("sqlite", database=str(db_path())), connect_args={"timeout": 30})
+    with closing(sqlite3.connect(db_path(), timeout=30)) as db:
+        db.executescript(SCHEMA)
+    engine = _open_to_write()
     try:
-        SQLModel.metadata.create_all(engine)
+        with engine.begin() as connection:
+            SQLModel.metadata.create_all(connection)
+            _upgrade(connection)
         with Session(engine) as session:
             if session.exec(select(Hotel)).first() is None:
                 session.add_all(first_hotels())
@@ -121,6 +152,6 @@ def followed():
     return {hotel.short: hotel.id_tripadvisor for hotel in read_hotels() if not hotel.mon_hotel}
 
 
-def direct_scraper(short):
-    """Module qui lit le site de cet hôtel, None s'il n'y en a pas."""
-    return next((hotel.direct for hotel in read_hotels() if hotel.short == short), None)
+def find_hotel(short):
+    """L'hôtel de cette colonne du Sheet, None s'il n'est pas dans la base."""
+    return next((hotel for hotel in read_hotels() if hotel.short == short), None)

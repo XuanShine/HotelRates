@@ -35,6 +35,10 @@ def _hotel_fields(hotel):
     """{champ de models.Hotel: élément}"""
     return {
         "name": _styled(ui.input("Nom", value=hotel.name)),
+        "ville": _styled(
+            ui.input("Ville", value=hotel.ville),
+            "" if hotel.mon_hotel else "Avec le nom, sert à le trouver sur Agoda et Trip.com",
+        ),
         "etoiles": _styled(ui.select(STARS, label="Étoiles", value=hotel.etoiles, clearable=True)),
         "chambres": _styled(
             ui.number("Chambres", value=hotel.chambres, step=1),
@@ -105,8 +109,8 @@ class HotelsView:
             left, narrow = {"align": "left"}, {"classes": "max-sm:hidden", "headerClasses": "max-sm:hidden"}
             self.table = ui.table(rows=[], row_key="id", columns=[
                 {"name": name, "label": label, "field": name} | options for name, label, options in (
-                    ("name", "Hôtel", left), ("role", "Rôle", left), ("stars", "Étoiles", {}), ("rooms", "Chambres", narrow),
-                    ("booking", "Booking / 10", {}), ("google", "Google / 5", {}),
+                    ("name", "Hôtel", left), ("ville", "Ville", left | narrow), ("role", "Rôle", left), ("stars", "Étoiles", {}),
+                    ("rooms", "Chambres", narrow), ("booking", "Booking / 10", {}), ("google", "Google / 5", {}),
                 )
             ]).props("dense flat").classes("w-full first-column-fixed")
             self.table.add_slot("body-cell-name", NAME)
@@ -119,7 +123,7 @@ class HotelsView:
         hotels = read_hotels()
         self.count.text = f"{plural(sum(hotel.concurrent for hotel in hotels), 'concurrent')} sur {plural(len(followed()), 'hôtel suivi', 'hôtels suivis')}"
         self.table.update_rows([{
-            "id": hotel.id, "name": hotel.name, "short": hotel.short,
+            "id": hotel.id, "name": hotel.name, "ville": hotel.ville or MISSING, "short": hotel.short,
             "role": ROLES["mine" if hotel.mon_hotel else "competitor" if hotel.concurrent else "followed"],
             "stars": f"{hotel.etoiles} ★" if hotel.etoiles else MISSING if hotel.etoiles is None else STARS[0],
             "rooms": number(hotel.chambres),
@@ -217,10 +221,13 @@ class OtherSettingsView:
                                                       on_change=self.preview), "À partir de ce soir"),
                     "minutes_releve": every("minutes_releve", "Relever un prix toutes les", "Un hôtel et une nuit pris au hasard"),
                     "minutes_prix_manquant": every("minutes_prix_manquant", "Chercher un prix manquant toutes les", "À 30 % près"),
+                    "minutes_adultes": every("minutes_adultes", "Relever une nuit pour 1 à 4 adultes toutes les",
+                                             "Chez tous les hôtels, le mien compris"),
                     "heure_ce_soir": _styled(ui.input("Relever tous les prix de ce soir à", value=current.heure_ce_soir).props("type=time"),
                                              "Chaque jour"),
                 }
             self.rereading = ui.label().classes("muted").mark("rereading")
+            self.rereading_adults = ui.label().classes("muted").mark("rereading-adults")
         with ui.column().classes("card gap-3"):
             ui.label("Calcul de mes prix").classes("font-semibold")
             with ui.element("div").classes(GRID.replace("sm:grid-cols-2", "sm:grid-cols-3")):
@@ -234,13 +241,18 @@ class OtherSettingsView:
         self.preview()
 
     def preview(self):
-        if "minutes_releve" not in self.fields:
+        if not hasattr(self, "rereading_adults"):
             return
-        nights, minutes = self.fields["jours_suivis"].value, self.fields["minutes_releve"].value
+        nights = self.fields["jours_suivis"].value
+        minutes = self.fields["minutes_releve"].value
+        minutes_adults = self.fields["minutes_adultes"].value
         self.rereading.text = (
             f"Avec {plural(self.hotels, 'hôtel suivi', 'hôtels suivis')}, un même prix est relevé "
             f"{settings.rereading(self.hotels, nights, minutes)} en moyenne."
         ) if self.hotels and nights and minutes else ""
+        self.rereading_adults.text = (
+            f"Pour 1 à 4 adultes, chaque nuit est relevée {settings.rereading(1, nights, minutes_adults)}."
+        ) if nights and minutes_adults else ""
 
     async def save(self):
         if not await _save(self.button, self.fields, settings.save_settings):

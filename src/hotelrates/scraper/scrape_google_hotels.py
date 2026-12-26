@@ -1,13 +1,13 @@
 """
-Scrape les hotels proches de Grasse sur Google Hotels (Google Travel).
+Scrape les hôtels d'une ville sur Google Hotels (Google Travel).
 
 Le script ouvre la recherche Google Hotels, accepte le bandeau de consentement
 si present, puis extrait les cartes hotel visibles avec leur prix en euros.
 
 Usage:
-    python scrape_google_hotels_grasse.py
-    python scrape_google_hotels_grasse.py --query "Grasse" --limit 20
-    python scrape_google_hotels_grasse.py --output google_hotels_grasse.csv
+    python -m hotelrates.scraper.scrape_google_hotels
+    python -m hotelrates.scraper.scrape_google_hotels --ville "Nice" --limit 20
+    python -m hotelrates.scraper.scrape_google_hotels --output google_hotels.csv
 """
 
 from __future__ import annotations
@@ -38,12 +38,14 @@ class HotelPrice:
 
 def parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser(
-        description="Scrape les prix Google Hotels pour les hotels proches de Grasse."
+        description="Scrape les prix Google Hotels des hôtels d'une ville."
     )
     parser.add_argument(
+        "--ville",
         "--query",
+        dest="ville",
         default="Grasse",
-        help="Lieu recherche (defaut: Grasse).",
+        help="Ville recherchée (défaut: Grasse).",
     )
     parser.add_argument(
         "--checkin",
@@ -236,14 +238,14 @@ def load_results(page: Page, limit: int, max_scrolls: int) -> list[HotelPrice]:
 
 
 def scrape_google_hotels(
-    query: str = "Grasse",
+    ville: str = "Grasse",
     checkin: date | None = None,
     checkout: date | None = None,
     limit: int = 20,
     max_scrolls: int = 8,
     headless: bool = False,
 ) -> list[HotelPrice]:
-    url = build_search_url(query)
+    url = build_search_url(ville)
 
     with sync_playwright() as playwright:
         browser = playwright.chromium.launch(headless=headless)
@@ -306,7 +308,7 @@ def main() -> None:
 
     try:
         hotels = scrape_google_hotels(
-            query=args.query,
+            ville=args.ville,
             checkin=checkin,
             checkout=checkout,
             limit=args.limit,

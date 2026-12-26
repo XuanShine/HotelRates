@@ -115,6 +115,14 @@ def schedule_update_random_price(sheet_key, days):
 
 
 @catch_exceptions
+def schedule_update_prices_by_adults(days):
+    logger.info(f"update_prices_by_adults... (days:{days})")
+    night, count = veille_competitive.update_prices_by_adults(days)
+    logger.info(f"{count} reading(s) saved for {night:%Y-%m-%d}")
+    logger.info("update_prices_by_adults... DONE")
+
+
+@catch_exceptions
 def yield_revenue(sheet_key):
     # TODO
     logger.info(f"yield_revenue... (key: {sheet_key})")
@@ -193,7 +201,8 @@ def watch_settings():
     if settings.model_dump() == _applied_settings:
         return
     schedule.clear(ADJUSTABLE)
-    for data_client in read_clients().values():
+    clients = read_clients()
+    for data_client in clients.values():
         key = data_client["key"]
         if data_client.get("veille"):
             shortest, longest = (max(1, round(settings.minutes_prix_manquant * ratio)) for ratio in (0.7, 1.3))
@@ -204,6 +213,10 @@ def watch_settings():
             ).tag(ADJUSTABLE)
         if data_client.get("calcul") and data_client.get("channelManager") and data_client.get("dispo"):
             schedule.every(settings.minutes_calcul).minutes.do(yield_revenue, key).tag(ADJUSTABLE)
+    if any(data_client.get("veille") for data_client in clients.values()):
+        schedule.every(settings.minutes_adultes).minutes.do(
+            schedule_update_prices_by_adults, settings.jours_suivis
+        ).tag(ADJUSTABLE)
     _applied_settings = settings.model_dump()
     logger.info(f"Settings applied: {settings.model_dump_json(exclude={'id'})}")
 

@@ -7,14 +7,16 @@
 
 import pandas as pd
 import numpy as np
+from concurrent.futures import ThreadPoolExecutor
 from random import choice
 from . import history
 from .adapters import sheets as ss
-from .database import direct_scraper, followed
+from .database import find_hotel, followed, read_hotels
 from .limits import MAX_COMPETITOR_PRICE, outliers
+from .models import ADULTS
 from .scraper import xotelo
 import importlib
-from datetime import date, datetime, timedelta
+from datetime import date, datetime
 pd.set_option('future.no_silent_downcasting', True)
 import os
 
@@ -75,72 +77,60 @@ def _xotelo_price(tr_key, night) -> int:
 
 
 def _agoda_price(hotel, night) -> int:
-    """Prix Agoda d'une colonne du sheet. 0 si absent ou en erreur."""
-    from .scraper.scrape_agoda_grasse import scrape_sheet_hotels
+    """Prix Agoda d'un hôtel. 0 si absent ou en erreur."""
+    from .scraper.scrape_agoda import hotel_price
 
-    checkin = _night_date(night)
     try:
-        found = scrape_sheet_hotels(checkin, [hotel], headless=True)
+        card = hotel_price(hotel.name, hotel.ville, _night_date(night), headless=True)
     except Exception as e:
-        logger.warning(f"scrape_agoda_grasse a échoué pour {hotel}: {e}")
+        logger.warning(f"scrape_agoda a échoué pour {hotel.short}: {e}")
         return 0
-    card = found.get(hotel)
-    if card is None:
-        return 0
-    return _plausible_price(card.price_eur)
+    return _plausible_price(card.price_eur) if card else 0
 
 
 def _trip_price(hotel, night) -> int:
-    """Prix Trip.com d'une colonne du sheet. 0 si absent ou en erreur."""
-    from .scraper.scrape_agoda_grasse import match_sheet_hotels
-    from .scraper.scrape_trip_grasse import scrape_trip_grasse
+    """Prix Trip.com d'un hôtel. 0 si absent ou en erreur."""
+    from .scraper.scrape_trip import hotel_price
 
-    checkin = _night_date(night)
     try:
-        cards = scrape_trip_grasse(checkin, checkin + timedelta(days=1), limit=30)
+        card = hotel_price(hotel.name, hotel.ville, _night_date(night))
     except Exception as e:
-        logger.warning(f"scrape_trip_grasse a échoué pour {hotel}: {e}")
+        logger.warning(f"scrape_trip a échoué pour {hotel.short}: {e}")
         return 0
-    card = match_sheet_hotels(cards, [hotel]).get(hotel)
-    if card is None:
-        return 0
-    return _plausible_price(card.price_eur)
+    return _plausible_price(card.price_eur) if card else 0
 
 
 def fetch_price(hotel, tr_key, night):
     """(prix, source) : site direct, puis Xotelo, puis Agoda, puis Trip.com. (0, None) sans prix.
 
-    Agoda et Trip.com ne servent qu'aux hôtels de SHEET_HOTELS, qui dit comment les reconnaître dans une
-    liste de résultats : un hôtel ajouté depuis l'interface pourrait y être pris pour un autre.
+    Agoda et Trip.com cherchent l'hôtel par son nom et sa ville ; sans ville dans la base, ils sont sautés.
     """
-    from .scraper.scrape_agoda_grasse import SHEET_HOTELS
-
-    module_name = direct_scraper(hotel)
-    if module_name:
-        price = _direct_price(module_name, night)
+    record = find_hotel(hotel)
+    if record and record.direct:
+        price = _direct_price(record.direct, night)
         if price > 0:
-            logger.debug(f"{hotel} via {module_name}: {price}")
+            logger.debug(f"{hotel} via {record.direct}: {price}")
             return price, "direct"
-        logger.info(f"{hotel}: {module_name} sans prix, fallback xotelo")
+        logger.info(f"{hotel}: {record.direct} sans prix, fallback xotelo")
 
     price = _xotelo_price(tr_key, night)
     if price > 0:
         logger.debug(f"{hotel} via xotelo: {price}")
         return price, "xotelo"
-    if hotel not in SHEET_HOTELS:
-        logger.info(f"{hotel}: xotelo sans prix")
+    if record is None or not record.ville:
+        logger.info(f"{hotel}: xotelo sans prix, et pas de ville pour chercher sur Agoda et Trip.com")
         return 0, None
-    logger.info(f"{hotel}: xotelo sans prix, fallback scrape_agoda_grasse")
+    logger.info(f"{hotel}: xotelo sans prix, fallback scrape_agoda")
 
-    price = _agoda_price(hotel, night)
+    price = _agoda_price(record, night)
     if price > 0:
-        logger.debug(f"{hotel} via scrape_agoda_grasse: {price}")
+        logger.debug(f"{hotel} via scrape_agoda: {price}")
         return price, "agoda"
-    logger.info(f"{hotel}: scrape_agoda_grasse sans prix, fallback scrape_trip_grasse")
+    logger.info(f"{hotel}: scrape_agoda sans prix, fallback scrape_trip")
 
-    price = _trip_price(hotel, night)
+    price = _trip_price(record, night)
     if price > 0:
-        logger.debug(f"{hotel} via scrape_trip_grasse: {price}")
+        logger.debug(f"{hotel} via scrape_trip: {price}")
         return price, "trip"
     return 0, None
 
@@ -213,6 +203,38 @@ def update_random_price(df, trip_key, days):
         logger.info(f"no dates in the next {days} days")
         return pd.DataFrame()
     return find_price(trip_key, choice(nights), [choice(list(trip_key))])
+
+
+def _adult_prices(hotel, night):
+    """Relevés Xotelo d'un hôtel pour une nuit : [(colonne du Sheet, adultes, prix ou None)]."""
+    counts = ADULTS if hotel.mon_hotel else tuple(count for count in ADULTS if count != 2)
+    readings = []
+    for adults in counts:
+        try:
+            price = xotelo.lowest_price(hotel.id_tripadvisor, night, adults)
+        except Exception as e:
+            logger.warning(f"xotelo.lowest_price a échoué pour {hotel.short} ({adults} adultes): {e}")
+            break
+        if price is None:
+            readings.append((hotel.short, adults, None))
+        else:
+            plausible = _plausible_price(price)
+            if plausible:
+                readings.append((hotel.short, adults, plausible))
+    return readings
+
+
+def update_prices_by_adults(days):
+    """Relève sur Xotelo les prix d'une nuit pour 1 à 4 adultes, les miens compris. Renvoie la nuit et le nombre de relevés."""
+    night = history.next_night_by_adults(days)
+    hotels = read_hotels()
+    with ThreadPoolExecutor(max_workers=3) as pool:
+        results = list(pool.map(lambda hotel: _adult_prices(hotel, night), hotels))
+    readings = [reading for group in results for reading in group]
+    if not readings:
+        raise RuntimeError("Xotelo n'a répondu pour aucun hôtel")
+    history.save_prices_by_adults(night, readings)
+    return night, len(readings)
 
 
 if __name__ == "__main__":

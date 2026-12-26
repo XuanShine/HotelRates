@@ -1,10 +1,10 @@
 """
-Scrape les prix des hotels proches de Grasse sur KAYAK avec Playwright.
+Scrape les prix des hôtels d'une ville sur KAYAK avec Playwright.
 
 Usage:
-    python scrape_kayak_grasse.py --checkin 2026-07-31
-    python scrape_kayak_grasse.py --checkin 2026-07-31 --checkout 2026-08-02 --limit 20
-    python scrape_kayak_grasse.py --checkin 2026-07-31 --output kayak_grasse.csv
+    python -m hotelrates.scraper.scrape_kayak --ville Grasse --checkin 2026-07-31
+    python -m hotelrates.scraper.scrape_kayak --ville Peymeinade --checkin 2026-07-31 --checkout 2026-08-02 --limit 20
+    python -m hotelrates.scraper.scrape_kayak --checkin 2026-07-31 --output kayak.csv
 """
 
 from __future__ import annotations
@@ -16,10 +16,15 @@ import re
 import sys
 from dataclasses import dataclass
 from datetime import date, datetime, timedelta
+from urllib.parse import quote
 
+import requests
 from playwright.sync_api import Page, TimeoutError as PlaywrightTimeoutError, sync_playwright
 
-KAYAK_BASE_URL = "https://www.kayak.fr/hotels/Grasse,France-c43800"
+from .matching import words
+
+KAYAK_HOTELS_URL = "https://www.kayak.fr/hotels"
+KAYAK_SUGGEST_URL = "https://www.kayak.fr/mvm/smartyv2/search"
 DEFAULT_USER_AGENT = (
     "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
     "(KHTML, like Gecko) Chrome/128.0.0.0 Safari/537.36"
@@ -35,8 +40,9 @@ class HotelPrice:
 
 def parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser(
-        description="Scrape les prix KAYAK des hotels proches de Grasse pour une date donnee."
+        description="Scrape les prix KAYAK des hôtels d'une ville pour une date donnée."
     )
+    parser.add_argument("--ville", default="Grasse", help="Ville recherchée (défaut: Grasse).")
     parser.add_argument("--checkin", required=True, help="Date d'arrivee au format YYYY-MM-DD.")
     parser.add_argument(
         "--checkout",
@@ -53,9 +59,31 @@ def parse_iso_date(value: str) -> date:
     return datetime.strptime(value, "%Y-%m-%d").date()
 
 
-def build_search_url(checkin: date, checkout: date, adults: int) -> str:
+def find_city(ville: str) -> str | None:
+    """Segment d'URL KAYAK d'une ville en France (ex. 'Grasse,France-c43800'), ou None."""
+    wanted = words(ville)
+    if not wanted:
+        return None
+    response = requests.get(
+        KAYAK_SUGGEST_URL,
+        params={"f": "j", "s": 50, "where": ville, "lc": "fr"},
+        headers={"User-Agent": DEFAULT_USER_AGENT},
+        timeout=20,
+    )
+    response.raise_for_status()
+    for item in response.json():
+        if item.get("loctype") != "city" or item.get("cc") != "FR":
+            continue
+        cityonly = item.get("cityonly") or ""
+        ctid = item.get("ctid")
+        if ctid and words(cityonly) == wanted:
+            return f"{quote(cityonly)},France-c{ctid}"
+    return None
+
+
+def build_search_url(city: str, checkin: date, checkout: date, adults: int) -> str:
     return (
-        f"{KAYAK_BASE_URL}/{checkin.isoformat()}/{checkout.isoformat()}/"
+        f"{KAYAK_HOTELS_URL}/{city}/{checkin.isoformat()}/{checkout.isoformat()}/"
         f"{adults}adults;map?sort=rank_a"
     )
 
@@ -198,20 +226,25 @@ def extract_hotels(page: Page, limit: int) -> list[HotelPrice]:
     return hotels
 
 
-def scrape_kayak_grasse(
+def scrape_kayak(
+    ville: str,
     checkin: date,
     checkout: date,
     adults: int = 2,
     limit: int = 20,
     headless: bool = False,
 ) -> list[HotelPrice]:
+    city = find_city(ville)
+    if city is None:
+        raise RuntimeError(f"Ville inconnue de KAYAK : {ville}")
+
     with sync_playwright() as playwright:
         browser = playwright.chromium.launch(headless=headless)
         context = browser.new_context(user_agent=DEFAULT_USER_AGENT, locale="fr-FR")
         page = context.new_page()
 
         try:
-            url = build_search_url(checkin, checkout, adults)
+            url = build_search_url(city, checkin, checkout, adults)
             page.goto(url, wait_until="domcontentloaded", timeout=45000)
             _dismiss_overlays(page)
 
@@ -257,7 +290,8 @@ def main() -> None:
         sys.exit(1)
 
     try:
-        hotels = scrape_kayak_grasse(
+        hotels = scrape_kayak(
+            ville=args.ville,
             checkin=checkin,
             checkout=checkout,
             adults=args.adults,

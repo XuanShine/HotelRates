@@ -2,6 +2,7 @@
 import os
 import sqlite3
 import sys
+import threading
 import unittest
 from contextlib import closing
 from pathlib import Path
@@ -32,6 +33,35 @@ class HotelsTests(unittest.TestCase):
             rows = db.execute("SELECT short, mon_hotel, concurrent FROM hotel ORDER BY rowid").fetchall()
         self.assertEqual(rows, [("Aroma", 1, 0), *((short, 0, 1) for short in COMPETITORS), ("EspritDAzur", 0, 0)])
         self.assertEqual(database.read_hotels(), database.first_hotels())
+
+    def test_first_start_creates_price_tables(self):
+        database.fill_database()
+        self.assertEqual(history.summary()["count"], 0)
+        df = pd.DataFrame({"LaPoste": [75, 80]}, index=pd.to_datetime(["2027-05-12", "2027-05-13"]))
+        with captured_logs() as logs:
+            saved = history.save_sheet_prices(df, {"LaPoste": "g1380878-d2184159"})
+        self.assertEqual(logs, [])
+        self.assertGreater(saved, 0)
+        self.assertEqual(history.competitor_prices()["prix"].tolist(), [75.0, 80.0])
+
+    def test_simultaneous_starts_fill_the_database_without_error(self):
+        for _ in range(5):
+            with data_folder(), captured_logs() as logs:
+                ready = threading.Barrier(4)
+
+                def start():
+                    ready.wait()
+                    database.fill_database()
+
+                threads = [threading.Thread(target=start) for _ in range(4)]
+                for thread in threads:
+                    thread.start()
+                for thread in threads:
+                    thread.join()
+                self.assertEqual(logs, [])
+                with closing(sqlite3.connect(history.db_path())) as db:
+                    self.assertEqual(db.execute("SELECT COUNT(*) FROM hotel").fetchone(), (9,))
+                    self.assertEqual(db.execute("SELECT COUNT(*) FROM reglages").fetchone(), (1,))
 
     def test_changes_survive_a_restart(self):
         with database.open_session() as session:
@@ -73,9 +103,95 @@ class HotelsTests(unittest.TestCase):
     def test_the_own_site_of_a_hotel_comes_first(self):
         with database.open_session() as session:
             session.get(Hotel, "casabella").direct = "scrape_casabella"
+        self.assertEqual(database.find_hotel("Casabella").direct, "scrape_casabella")
+        self.assertIsNone(database.find_hotel("Inconnu"))
         with patch.object(veille_competitive, "_direct_price", return_value=90) as direct:
             self.assertEqual(veille_competitive.fetch_price("Casabella", "g666506-d6869362", None), (90, "direct"))
         direct.assert_called_once_with("scrape_casabella", None)
+
+    def test_migration_adds_ville_and_minutes_adultes_to_an_existing_database(self):
+        # Exact schema of commit 7e4d907 (before ville and minutes_adultes existed).
+        history.db_path().parent.mkdir(parents=True, exist_ok=True)
+        with closing(sqlite3.connect(history.db_path())) as db:
+            db.execute("""
+                CREATE TABLE hotel (
+                    id VARCHAR NOT NULL,
+                    name VARCHAR NOT NULL,
+                    short VARCHAR NOT NULL,
+                    id_tripadvisor VARCHAR NOT NULL,
+                    url_expedia VARCHAR,
+                    direct VARCHAR,
+                    mon_hotel BOOLEAN NOT NULL,
+                    concurrent BOOLEAN NOT NULL,
+                    etoiles INTEGER,
+                    chambres INTEGER,
+                    note_booking FLOAT,
+                    note_google FLOAT,
+                    PRIMARY KEY (id),
+                    UNIQUE (short),
+                    UNIQUE (id_tripadvisor),
+                    CONSTRAINT mon_hotel_n_est_pas_un_concurrent CHECK (NOT (mon_hotel AND concurrent)),
+                    CONSTRAINT etoiles_de_0_a_5 CHECK (etoiles BETWEEN 0 AND 5),
+                    CONSTRAINT chambres_positives CHECK (chambres > 0),
+                    CONSTRAINT note_booking_sur_10 CHECK (note_booking BETWEEN 0 AND 10),
+                    CONSTRAINT note_google_sur_5 CHECK (note_google BETWEEN 0 AND 5)
+                )
+            """)
+            db.execute("""
+                CREATE TABLE reglages (
+                    id INTEGER NOT NULL,
+                    jours_suivis INTEGER NOT NULL,
+                    minutes_releve INTEGER NOT NULL,
+                    minutes_prix_manquant INTEGER NOT NULL,
+                    heure_ce_soir VARCHAR NOT NULL,
+                    minutes_calcul INTEGER NOT NULL,
+                    prix_min FLOAT NOT NULL,
+                    prix_max FLOAT NOT NULL,
+                    PRIMARY KEY (id),
+                    CONSTRAINT une_seule_ligne CHECK (id = 1),
+                    CONSTRAINT jours_positifs CHECK (jours_suivis > 0),
+                    CONSTRAINT minutes_positives CHECK (minutes_releve > 0 AND minutes_prix_manquant > 0 AND minutes_calcul > 0),
+                    CONSTRAINT heure_valide CHECK (heure_ce_soir GLOB '[01][0-9]:[0-5][0-9]' OR heure_ce_soir GLOB '2[0-3]:[0-5][0-9]'),
+                    CONSTRAINT prix_min_sous_prix_max CHECK (prix_min > 0 AND prix_min < prix_max)
+                )
+            """)
+            # Known hotel with user edit (note_booking=9.1) and custom id, known hotel at Peymeinade, user-added hotel;
+            # other starter hotels (like casabella) were removed by the user.
+            db.executemany(
+                "INSERT INTO hotel VALUES (?, ?, ?, ?, NULL, NULL, ?, ?, ?, ?, ?, ?)",
+                [
+                    ("panorama", "Hotel Panorama", "Aroma", "g187224-d219923", 1, 0, None, 32, 7.2, 3.2),
+                    ("poste_custom", "Hotel de la Poste", "LaPoste", "g1380878-d2184159", 0, 1, None, 13, 7.2, 3.8),
+                    ("espritdazur", "Hotel Esprit d'Azur Nice", "EspritDAzur", "g187234-d197206", 0, 0, 3, 37, 9.1, 4.5),
+                    ("f1", "F1", "F1", "g187247-d507525", 0, 0, None, None, None, None),
+                ],
+            )
+            db.execute("INSERT INTO reglages VALUES (1, 60, 15, 20, '02:00', 12, 55, 500)")
+            db.commit()
+
+        with captured_logs() as logs:
+            database.fill_database()
+        self.assertEqual(logs, [])
+
+        found = {hotel.short: hotel for hotel in database.read_hotels()}
+        self.assertEqual(set(found), {"Aroma", "LaPoste", "EspritDAzur", "F1"})
+        self.assertEqual(found["Aroma"].ville, "Grasse")
+        self.assertEqual(found["LaPoste"].ville, "Peymeinade")
+        self.assertEqual((found["EspritDAzur"].ville, found["EspritDAzur"].note_booking), ("Nice", 9.1))
+        self.assertIsNone(found["F1"].ville)
+        saved = database.read_settings()
+        self.assertEqual((saved.minutes_adultes, saved.jours_suivis, saved.prix_min), (30, 60, 55))
+
+        # A second startup never overwrites a city or minutes_adultes edited by the user.
+        with database.open_session() as session:
+            session.get(Hotel, "espritdazur").ville = "Nice Centre"
+            session.get(Hotel, "poste_custom").ville = None
+            session.get(Settings, 1).minutes_adultes = 45
+        database.fill_database()
+        found = {hotel.short: hotel for hotel in database.read_hotels()}
+        self.assertEqual(found["EspritDAzur"].ville, "Nice Centre")
+        self.assertIsNone(found["LaPoste"].ville)
+        self.assertEqual(database.read_settings().minutes_adultes, 45)
 
     def test_impossible_values_are_refused_and_nothing_is_saved(self):
         for wrong in ({"note_google": 8.4}, {"note_booking": 11}, {"etoiles": 6}, {"chambres": 0},
@@ -143,7 +259,7 @@ class SettingsTests(unittest.TestCase):
         self.assertEqual(price_bounds(), (50, 400))
 
     def test_impossible_settings_are_refused(self):
-        for wrong in ({"prix_min": 700}, {"prix_min": 0}, {"minutes_calcul": 0}, {"jours_suivis": 0}, {"id": 2},
+        for wrong in ({"prix_min": 700}, {"prix_min": 0}, {"minutes_calcul": 0}, {"minutes_adultes": 0}, {"jours_suivis": 0}, {"id": 2},
                       {"heure_ce_soir": "25:00"}, {"heure_ce_soir": "1:10"}):
             with self.assertRaises(IntegrityError, msg=wrong):
                 change_settings(**wrong)
@@ -153,9 +269,11 @@ class SettingsTests(unittest.TestCase):
         scheduler.load_clients()
         first = {
             "watch_config": 2, "cleanup": "00:05", "watch_settings": 1, "yield_revenue": 10, "update_random_price": 10,
-            "fill_one_missing_price_random": (7, 13), "find_price_today": "01:10",
+            "fill_one_missing_price_random": (7, 13), "update_prices_by_adults": 30, "find_price_today": "01:10",
         }
         self.assertEqual((self.jobs(), len(schedule.get_jobs())), (first, len(first)))
+        adults_job, = [job for job in schedule.get_jobs() if scheduler._job_name(job.job_func) == "update_prices_by_adults"]
+        self.assertEqual(adults_job.job_func.args, (90,))
         planned = schedule.get_jobs(scheduler.ADJUSTABLE)
 
         with captured_logs() as logs:
@@ -163,15 +281,25 @@ class SettingsTests(unittest.TestCase):
         self.assertEqual(logs, [])
         self.assertEqual(list(map(id, schedule.get_jobs(scheduler.ADJUSTABLE))), list(map(id, planned)))  # countdowns go on
 
-        change_settings(minutes_calcul=20, minutes_releve=5, minutes_prix_manquant=60, heure_ce_soir="03:30", jours_suivis=30)
+        change_settings(minutes_calcul=20, minutes_releve=5, minutes_prix_manquant=60, minutes_adultes=45, heure_ce_soir="03:30", jours_suivis=30)
         with captured_logs() as logs:
             scheduler.watch_settings()
         self.assertEqual(len(logs), 1)
         self.assertEqual((self.jobs(), len(schedule.get_jobs())), (first | {
-            "yield_revenue": 20, "update_random_price": 5, "fill_one_missing_price_random": (42, 78), "find_price_today": "03:30",
+            "yield_revenue": 20, "update_random_price": 5, "fill_one_missing_price_random": (42, 78),
+            "update_prices_by_adults": 45, "find_price_today": "03:30",
         }, len(first)))
         reading, = [job for job in schedule.get_jobs() if scheduler._job_name(job.job_func) == "update_random_price"]
         self.assertEqual(reading.job_func.args[1], 30)
+        adults_job, = [job for job in schedule.get_jobs() if scheduler._job_name(job.job_func) == "update_prices_by_adults"]
+        self.assertEqual(adults_job.job_func.args, (30,))
+
+    def test_adults_job_is_scheduled_once_even_with_multiple_clients(self):
+        clients = {"A": {"key": "k1", "veille": True}, "B": {"key": "k2", "veille": True}}
+        with patch.object(scheduler, "read_clients", return_value=clients):
+            scheduler.watch_settings()
+        adults_jobs = [job for job in schedule.get_jobs() if scheduler._job_name(job.job_func) == "update_prices_by_adults"]
+        self.assertEqual(len(adults_jobs), 1)
 
     def test_the_price_limits_apply_to_the_next_computation(self):
         df = pd.DataFrame({"maj": "[900]", "Dispo": 32, "Libre": 32, "Aroma": 80}, index=[pd.Timestamp.now().normalize()])
@@ -187,7 +315,7 @@ class ModelTests(unittest.TestCase):
             session.flush()
             hotel = session.exec(select(Hotel).where(Hotel.id == "f1")).one()
             self.assertEqual((hotel.concurrent, hotel.mon_hotel), (False, False))
-            self.assertEqual({hotel.url_expedia, hotel.direct, hotel.etoiles, hotel.chambres, hotel.note_booking, hotel.note_google}, {None})
+            self.assertEqual({hotel.ville, hotel.url_expedia, hotel.direct, hotel.etoiles, hotel.chambres, hotel.note_booking, hotel.note_google}, {None})
 
 
 if __name__ == "__main__":

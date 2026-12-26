@@ -36,7 +36,7 @@ Par défaut, seule la machine qui l'héberge y a accès. Pour l'ouvrir d'ailleur
 | Données | Emplacement |
 |---|---|
 | Nuits, règles, événements, dernier prix de chaque concurrent | Google Sheet, modifiable à la main |
-| Tous les prix relevés et tous mes prix, pour comparer les années | `data/hotelrates.db` (SQLite) |
+| Tous les prix relevés (dont ceux pour 1 à 4 adultes) et tous mes prix, pour comparer les années | `data/hotelrates.db` (SQLite) |
 | Hôtels : le mien, les concurrents, ceux seulement suivis | table `hotel` de la même base |
 | Réglages de l'automate | table `reglages` de la même base |
 | Journal de l'automate | `data/automate.log` |
@@ -56,12 +56,18 @@ Une copie de Feuille1 gardée dans un autre onglet peut servir de point de compa
 
 L'automate la reprend à son prochain démarrage, une seule fois : l'onglet peut ensuite être supprimé.
 
+## Prix pour 1 à 4 adultes
+
+Le menu « Adultes » de l'interface affiche quatre pages (1, 2, 3 et 4 adultes) avec les prix publics de mon hôtel et de tous les hôtels suivis, lus sur Xotelo. Le prix affiché pour mon hôtel est son prix public : il peut différer de celui envoyé à WuBook.
+
+L'automate relève une nuit toutes les 30 minutes par défaut (environ 2 jours pour couvrir 90 nuits). La fréquence se règle dans « Paramètres » → « Autres paramètres ».
+
 ## Paramètres
 
 Le menu « Paramètres » de l'interface a trois pages. L'automate en tient compte sans redémarrage.
 
-- **Mon hôtel** : nom, étoiles, chambres, notes Booking et Google. Pour information : ces champs ne changent pas mes prix.
-- **Liste des hôtels** : ajouter, modifier ou retirer un hôtel. Les prix d'un concurrent comptent dans le calcul des miens ; ceux des autres, comme Esprit d'Azur, sont seulement relevés. Un hôtel ajouté reçoit sa colonne dans le Sheet au relevé suivant. Un hôtel retiré garde son historique et sa colonne.
+- **Mon hôtel** : nom, ville, étoiles, chambres, notes Booking et Google. Pour information : ces champs ne changent pas mes prix.
+- **Liste des hôtels** : ajouter, modifier ou retirer un hôtel (nom, ville, TripAdvisor…). Les prix d'un concurrent comptent dans le calcul des miens ; ceux des autres, comme Esprit d'Azur, sont seulement relevés. Un hôtel ajouté reçoit sa colonne dans le Sheet au relevé suivant. Un hôtel retiré garde son historique et sa colonne. Les prix sont d'abord relevés sur Xotelo, puis sur Agoda et Trip.com, où l'hôtel est cherché par son nom et sa ville.
 - **Autres paramètres** : nombre de nuits suivies, fréquence des relevés et du calcul, heure du relevé de ce soir, prix minimum et maximum.
 
 L'automate remplit la base à son premier démarrage, avec les valeurs de `src/hotelrates/database.py`. Ensuite, la base fait foi : `hotels.yml` n'existe plus et l'onglet `configHotelsConcurrents` du Sheet n'est plus lu.

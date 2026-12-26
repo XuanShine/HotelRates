@@ -14,7 +14,7 @@ import pandas as pd
 ROOT = Path(__file__).resolve().parents[1]
 sys.path[:0] = [str(ROOT / "src"), str(Path(__file__).parent)]
 
-from fakes import COMPETITORS, FakeWorksheet, data_folder, night, use_worksheets  # before nicegui: it sets its folder
+from fakes import COMPETITORS, FakeWorksheet, change_settings, data_folder, night, use_worksheets  # before nicegui: it sets its folder
 
 from nicegui import ui
 from nicegui.testing.user_simulation import user_simulation
@@ -84,7 +84,10 @@ class PagesTests(unittest.IsolatedAsyncioTestCase):
             await user.should_not_see("Prix des prochaines nuits")
             user.find("Mot de passe").type("au hasard").trigger("keydown.enter")
             await user.should_see("Mot de passe incorrect", retries=20)
-            for path in ("/", "/historique", "/automate", "/parametres/hotel", "/parametres/hotels", "/parametres/reglages", "/n-importe-quoi"):
+            for path in (
+                "/", "/adultes/1", "/adultes/2", "/adultes/3", "/adultes/4", "/historique", "/automate",
+                "/parametres/hotel", "/parametres/hotels", "/parametres/reglages", "/n-importe-quoi",
+            ):
                 response = await user.http_client.get(path)
                 self.assertEqual((response.status_code, response.headers["location"]), (307, "/login"), path)
 
@@ -218,15 +221,65 @@ class PagesTests(unittest.IsolatedAsyncioTestCase):
             await user.should_see("Échec : Calculer les prix et les envoyer à WuBook")
             await user.should_see("WubookError: refus de WuBook")
             await user.should_see("toutes les 10 minutes environ")
+            await user.should_see("Relever une nuit pour 1 à 4 adultes")
+            await user.should_see("toutes les 30 minutes")
             await user.should_see("chaque jour à 01:10")
             await user.should_not_see("cleanup... DONE")
             user.find("Alertes et erreurs seulement").click()
             await user.should_see("cleanup... DONE")
 
-    async def test_the_settings_menu(self):
+    async def test_the_navigation_menus(self):
         async with self.user() as user:
-            links, = [menu for menu in user.find(ui.menu).elements]
-            self.assertEqual([link.props["href"] for link in links.descendants() if isinstance(link, ui.link)], list(theme.SETTINGS_PAGES))
+            adults_menu, settings_menu = sorted(user.find(ui.menu).elements, key=lambda menu: menu.id)
+            self.assertEqual([link.props["href"] for link in adults_menu.descendants() if isinstance(link, ui.link)], list(theme.ADULTS_PAGES))
+            self.assertEqual([link.props["href"] for link in settings_menu.descendants() if isinstance(link, ui.link)], list(theme.SETTINGS_PAGES))
+
+    async def test_adults_pages(self):
+        change_settings(minutes_adultes=45)
+        async with self.user() as user:
+            for count, label in ((1, "Prix pour 1 adulte"), (2, "Prix pour 2 adultes"), (3, "Prix pour 3 adultes"), (4, "Prix pour 4 adultes")):
+                await user.open(f"/adultes/{count}")
+                await user.should_see(label, retries=20)
+                await user.should_see("Aucun prix relevé pour l'instant", retries=20)
+                await user.should_see("L'automate relève une nuit toutes les 45 minutes, en commençant par ce soir.")
+            response = await user.http_client.get("/adultes/5")
+            self.assertEqual(response.status_code, 404)
+
+            recent = f"{TODAY:%Y-%m-%d} 15:30:00"
+            old = f"{TODAY - pd.Timedelta(days=10):%Y-%m-%d} 09:15:00"
+            with patch.object(history, "_now", return_value=recent):
+                history.save_prices_by_adults(iso(0), [("Aroma", 2, 84), ("Ancien", 2, 50)])
+                history.save_competitor_price(iso(0), "LaPoste", 72, "agoda")
+                history.save_prices_by_adults(iso(1), [("Aroma", 2, None)])
+            with patch.object(history, "_now", return_value=old):
+                history.save_competitor_price(iso(0), "EspritDAzur", 61, "xotelo")
+
+            with patch.object(history, "prices_by_adults", wraps=history.prices_by_adults) as read_adults:
+                await user.open("/adultes/2")
+                await user.should_see("2 nuits relevées sur 90", retries=20)
+                table = self.table(user)
+                self.assertEqual([col["label"] for col in table.columns], ["Nuit", "Mon prix", *COMPETITORS, "EspritDAzur"])
+                self.assertEqual(len(table.rows), 30)
+                self.assertFalse(table.pagination_controls)
+
+                tonight = table.rows[0]
+                self.assertEqual(tonight["hotel_panorama"], {"text": f"84{NBSP}€", "tip": f"{TODAY:%d/%m} à 15:30, Xotelo", "old": False})
+                self.assertEqual(tonight["hotel_laposte"], {"text": f"72{NBSP}€", "tip": f"{TODAY:%d/%m} à 15:30, Agoda", "old": False})
+                self.assertEqual(
+                    tonight["hotel_espritdazur"],
+                    {"text": f"61{NBSP}€", "tip": f"{TODAY - pd.Timedelta(days=10):%d/%m} à 09:15, Xotelo", "old": True},
+                )
+                self.assertIsNone(tonight["hotel_casabella"])
+                tomorrow = table.rows[1]
+                self.assertEqual(tomorrow["hotel_panorama"], {"text": "–", "tip": f"Aucune offre le {TODAY:%d/%m} à 15:30", "old": False})
+                self.assertIsNone(tomorrow["hotel_laposte"])
+
+                self.assertEqual(read_adults.call_count, 1)
+                period, = user.find(ui.toggle).elements
+                period.set_value(90)
+                await until(lambda: len(self.table(user).rows) == 90)
+                self.assertTrue(self.table(user).pagination_controls)
+                self.assertEqual(read_adults.call_count, 1)
 
     async def test_my_hotel(self):
         async with self.user() as user:
@@ -254,6 +307,8 @@ class PagesTests(unittest.IsolatedAsyncioTestCase):
             await user.open("/parametres/hotels")
             await user.should_see(f"7{NBSP}concurrents sur 8{NBSP}hôtels suivis")
             self.assertEqual([row["role"][0] for row in self.table(user).rows], ["Mon hôtel", *["Concurrent"] * 7, "Suivi seulement"])
+            self.assertEqual((self.table(user).rows[0]["ville"], self.table(user).rows[1]["ville"], self.table(user).rows[-1]["ville"]),
+                             ("Grasse", "Peymeinade", "Nice"))
 
             self.choose(user, "espritdazur")
             await user.should_see("Colonne EspritDAzur du Sheet", retries=20)
@@ -268,9 +323,13 @@ class PagesTests(unittest.IsolatedAsyncioTestCase):
             user.find("Nom").type("Hôtel des Mimosas").trigger("blur")
             user.find("TripAdvisor").type("https://www.tripadvisor.fr/Hotel_Review-g187224-d1-Reviews.html")
             user.find(marker="save").click()
+            await until(lambda: user.notify.contains(f"1{NBSP}champ à corriger"))
+            user.find("Ville").type("Grasse")
+            user.find(marker="save").click()
             await until(lambda: user.notify.contains("Hôtel ajouté"))
             added = self.table(user).rows[-1]
-            self.assertEqual((added["name"], added["short"], added["role"][0], added["stars"]), ("Hôtel des Mimosas", "HotelDesMimosas", "Suivi seulement", "–"))
+            self.assertEqual((added["name"], added["ville"], added["short"], added["role"][0], added["stars"]),
+                             ("Hôtel des Mimosas", "Grasse", "HotelDesMimosas", "Suivi seulement", "–"))
 
             self.choose(user, "hoteldesmimosas")
             await user.should_see("Colonne HotelDesMimosas du Sheet", retries=20)
@@ -287,8 +346,11 @@ class PagesTests(unittest.IsolatedAsyncioTestCase):
         async with self.user() as user:
             await user.open("/parametres/reglages")
             await user.should_see(f"Avec 8{NBSP}hôtels suivis, un même prix est relevé tous les 5{NBSP}jours en moyenne.")
+            await user.should_see(f"Pour 1 à 4 adultes, chaque nuit est relevée toutes les 45{NBSP}heures.")
             user.find("Relever un prix toutes les").clear().type("20")
             await user.should_see(f"tous les 10{NBSP}jours")
+            user.find("Relever une nuit pour 1 à 4 adultes toutes les").clear().type("60")
+            await user.should_see(f"tous les 4{NBSP}jours")
             user.find("Prix maximum").clear().type("40")
             user.find("Enregistrer").click()
             await until(lambda: user.notify.contains(f"1{NBSP}champ à corriger"))
@@ -296,7 +358,10 @@ class PagesTests(unittest.IsolatedAsyncioTestCase):
             user.find("Prix maximum").clear().type("450")
             user.find("Enregistrer").click()
             await until(lambda: user.notify.contains("L'automate les applique dans la minute."))
-        self.assertEqual((database.read_settings().minutes_releve, database.read_settings().prix_max), (20, 450))
+        self.assertEqual(
+            (database.read_settings().minutes_releve, database.read_settings().minutes_adultes, database.read_settings().prix_max),
+            (20, 60, 450),
+        )
 
     async def test_a_failed_change_is_told(self):
         async with self.user() as user:

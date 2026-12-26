@@ -11,6 +11,7 @@ JOBS = (
     ("yield_revenue", "Calculer les prix et les envoyer à WuBook", "toutes les {minutes_calcul} minutes"),
     ("update_random_price", "Relever un prix au hasard sur les {jours_suivis} prochaines nuits", "toutes les {minutes_releve} minutes"),
     ("fill_one_missing_price_random", "Relever un prix manquant", "toutes les {minutes_prix_manquant} minutes environ"),
+    ("update_prices_by_adults", "Relever une nuit pour 1 à 4 adultes", "toutes les {minutes_adultes} minutes"),
     ("find_price_today", "Relever tous les prix de ce soir", "chaque jour à {heure_ce_soir}"),
     ("cleanup", "Retirer du Sheet les nuits passées", "chaque jour à 00:05"),
     ("UPDATE_GO", "Mise à jour demandée avec le bouton", "sur demande"),
