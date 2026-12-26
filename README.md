@@ -129,24 +129,9 @@ Au premier démarrage, la base reçoit les événements autour de Grasse et Cann
 
 Les jours fériés sont ajoutés tout seuls, de l'an dernier à dans deux ans, avec le week-end et le pont.
 
-Pour l'instant, cette table n'a pas de page dans l'interface et ne change aucun prix. Les pages affichent toujours la colonne `Evenement` du Sheet.
+La page **Événements** permet de voir les nuits à venir ou passées, de corriger les dates, d'ajouter et de supprimer des lignes. **Préparer l'édition suivante** propose des dates décalées de 52 semaines, à confirmer.
 
-Pour ajouter un événement, dans le conteneur :
-
-```
-docker compose exec hotelrates python
-```
-
-```python
-from hotelrates.database import Evenement, open_session
-
-with open_session() as session:
-    session.add(Evenement(
-        nom="Congrès de parfumerie", ville="Grasse",
-        premiere_nuit="2027-10-04", derniere_nuit="2027-10-06",
-        confirme=True,
-    ))
-```
+Cette liste ne change aucun prix. Les autres pages affichent toujours la colonne `Evenement` du Sheet.
 
 ## API
 

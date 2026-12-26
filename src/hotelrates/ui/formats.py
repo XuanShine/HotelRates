@@ -43,6 +43,17 @@ def short_day(day, year=True):
     return f"{text} {day.year}" if year else text
 
 
+def night_range(first, last):
+    """Première et dernière nuit, sans répéter le mois et l'année en commun."""
+    if first == last:
+        return short_day(first)
+    if (first.year, first.month) == (last.year, last.month):
+        start = f"{DAYS[first.weekday()]} {first.day}"
+    else:
+        start = short_day(first, year=first.year != last.year)
+    return f"{start} → {short_day(last)}"
+
+
 def full_day(day):
     """samedi 26 décembre 2026"""
     first = "1er" if day.day == 1 else day.day

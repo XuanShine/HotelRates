@@ -262,3 +262,8 @@ def read_rooms():
         return (False, parent.nom.casefold(), parent.id, 1, room.nom.casefold(), room.id)
 
     return sorted(rooms, key=order)
+
+
+def read_events():
+    """Événements, jours fériés et vacances par première nuit, puis par nom."""
+    return sorted(_read(Evenement, list), key=lambda event: (event.premiere_nuit, event.nom))
