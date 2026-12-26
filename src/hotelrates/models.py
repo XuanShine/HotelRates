@@ -3,7 +3,7 @@
 Attention : ajouter un champ à un modèle ne l'ajoute pas à une table déjà créée, il faut aussi un ALTER TABLE
 (voir _upgrade dans database.py).
 """
-from sqlmodel import CheckConstraint, Field, PrimaryKeyConstraint, SQLModel
+from sqlmodel import CheckConstraint, Field, PrimaryKeyConstraint, SQLModel, UniqueConstraint
 
 ADULTS = (1, 2, 3, 4)  # nombres d'adultes relevés, un onglet du Dashboard chacun
 WUBOOK = "wubook"  # source de mon prix envoyé à WuBook, pour 2 adultes
@@ -107,3 +107,26 @@ class TypeChambre(SQLModel, table=True):
     prix_lie: int | None = None  # chambre dont elle suit le prix : WuBook ignore les prix qu'on lui envoie
     synchro_adulte: int | None = None  # 1 à 4 : mon prix pour ce nombre d'adultes est lu dans cette chambre ; vide : pas choisi. Rien n'y est envoyé
     telecharge_le: str  # 2026-12-26 15:30:00
+
+
+class Evenement(SQLModel, table=True):
+    """Un événement, un jour férié ou des vacances scolaires : une ligne par édition."""
+
+    __table_args__ = (
+        UniqueConstraint("nom", "premiere_nuit", name="une_ligne_par_edition"),
+        CheckConstraint("premiere_nuit <= derniere_nuit", name="nuits_dans_l_ordre"),
+        CheckConstraint("importance BETWEEN 1 AND 3", name="importance_de_1_a_3"),
+        CheckConstraint("type IN ('evenement', 'ferie', 'vacances')", name="type_connu"),
+    )
+
+    id: int | None = Field(default=None, primary_key=True)
+    type: str = "evenement"  # evenement, ferie (ajouté chaque année par l'automate) ou vacances (scolaires)
+    nom: str  # « MIPIM », sans l'année : le même nom relie les éditions entre elles. La zone des vacances en fait partie quand elle compte (« Vacances d'hiver zone B »)
+    ville: str | None = None  # Cannes, Grasse… Vide : partout, comme un jour férié
+    premiere_nuit: str  # 2027-03-14. Des nuits, pas des jours : on dort la veille d'un salon
+    derniere_nuit: str  # 2027-03-18
+    importance: int = 2  # 1 faible, 2 moyenne, 3 forte : l'effet sur mon hôtel, pas la taille de l'événement
+    confirme: bool = False  # faux : dates estimées d'après une autre année
+    regle: str | None = None  # règle de prix proposée, au format de la colonne maj : [250, 500]. Jamais appliquée seule
+    source: str | None = None  # page où vérifier les dates
+    note: str | None = None

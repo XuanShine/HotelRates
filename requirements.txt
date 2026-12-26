@@ -13,3 +13,4 @@ playwright==1.66.1
 beautifulsoup4==4.15.0
 nicegui==4.2.0
 sqlmodel==0.0.53
+holidays==0.111

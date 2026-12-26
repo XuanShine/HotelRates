@@ -1,6 +1,6 @@
-"""Hôtels et réglages de l'automate, dans la même base que l'historique des prix.
+"""Hôtels, réglages et événements de l'automate, dans la même base que l'historique des prix.
 
-La base fait foi. first_hotels() et first_settings() ne servent qu'à remplir une table vide :
+La base fait foi. first_hotels(), first_settings() et first_events() ne servent qu'à remplir une table vide :
 les modifier ensuite ne change rien à une base déjà remplie.
 """
 import os
@@ -11,10 +11,13 @@ from datetime import datetime
 from dotenv import load_dotenv
 from loguru import logger
 from sqlalchemy import URL, event, inspect, text
+from sqlalchemy.dialects.sqlite import insert
 from sqlalchemy.exc import DBAPIError
 from sqlmodel import Session, SQLModel, create_engine, select
 
-from .models import Hotel, Settings, TypeChambre, WUBOOK
+from .events import public_holidays
+from .first_events import first_events
+from .models import Evenement, Hotel, Settings, TypeChambre, WUBOOK
 from .paths import db_path
 
 load_dotenv()
@@ -55,6 +58,25 @@ def first_hotels():
         Hotel(id="espritdazur", name="Hotel Esprit d'Azur Nice", ville="Nice", short="EspritDAzur", id_tripadvisor="g187234-d197206",
               concurrent=False, etoiles=3, chambres=37, note_booking=8.9, note_google=4.5),
     ]
+
+
+def _add_events(session):
+    """Ajoute les événements de départ s'il n'y en a aucun, puis les jours fériés des années qui manquent."""
+    rows = []
+    if session.exec(select(Evenement).where(Evenement.type != "ferie")).first() is None:
+        rows.extend(first_events())
+    this_year = datetime.now().year
+    last = session.exec(
+        select(Evenement.premiere_nuit).where(Evenement.type == "ferie").order_by(Evenement.premiere_nuit.desc())
+    ).first()
+    first_year = int(last[:4]) + 1 if last else this_year - 1
+    for year in range(first_year, this_year + 3):
+        rows.extend(public_holidays(year))
+    if rows:
+        session.connection().execute(
+            insert(Evenement).on_conflict_do_nothing(),
+            [row.model_dump(exclude={"id"}) for row in rows],
+        )
 
 
 def _read_url():
@@ -148,6 +170,7 @@ def open_session():
                 session.add_all(first_hotels())
             if session.exec(select(Settings)).first() is None:
                 session.add(first_settings())
+            _add_events(session)
             session.commit()
             yield session
             session.commit()

@@ -41,6 +41,7 @@ Par défaut, seule la machine qui l'héberge y a accès. Pour l'ouvrir d'ailleur
 | Hôtels : le mien, les concurrents, ceux seulement suivis | table `hotel` de la même base |
 | Réglages de l'automate | table `reglages` de la même base |
 | Types de chambres WuBook et leur choix « Synchro adulte » | table `typechambre` de la même base |
+| Événements (salons, festivals…), jours fériés et vacances scolaires | table `evenement` de la même base |
 | Journal de l'automate | `data/automate.log` |
 
 **Sauvegarder `data/`** : une nuit passée disparaît du Sheet, l'historique est sa seule trace. La page Historique permet aussi de télécharger la base ou un fichier CSV (bouton « Exporter »).
@@ -119,6 +120,33 @@ with open_session() as session:
 ```
 
 Tout est enregistré à la fin du bloc `with`, ou rien en cas d'erreur.
+
+## Événements, jours fériés et vacances
+
+Une ligne par édition. Les dates sont des nuits, pas des jours : on dort la veille d'un salon.
+
+Au premier démarrage, la base reçoit les événements autour de Grasse et Cannes pour 2026 et 2027, et les vacances des zones A, B et C jusqu'à l'été 2028. `confirme` à faux signale des dates estimées, à corriger quand les vraies sont publiées. Ces deux listes ne se mettent pas à jour toutes seules.
+
+Les jours fériés sont ajoutés tout seuls, de l'an dernier à dans deux ans, avec le week-end et le pont.
+
+Pour l'instant, cette table n'a pas de page dans l'interface et ne change aucun prix. Les pages affichent toujours la colonne `Evenement` du Sheet.
+
+Pour ajouter un événement, dans le conteneur :
+
+```
+docker compose exec hotelrates python
+```
+
+```python
+from hotelrates.database import Evenement, open_session
+
+with open_session() as session:
+    session.add(Evenement(
+        nom="Congrès de parfumerie", ville="Grasse",
+        premiere_nuit="2027-10-04", derniere_nuit="2027-10-06",
+        confirme=True,
+    ))
+```
 
 ## API
 
