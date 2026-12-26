@@ -34,6 +34,19 @@ UPDATED = b"""<?xml version='1.0'?>
 </methodResponse>
 """
 
+PRICES = b"""<?xml version='1.0'?>
+<methodResponse>
+  <params><param><value><array><data>
+    <value><int>0</int></value>
+    <value><struct>
+      <member><name>1</name><value><array><data>
+        <value><double>70.0</double></value>
+      </data></array></value></member>
+    </struct></value>
+  </data></array></value></param></params>
+</methodResponse>
+"""
+
 TRUNCATED = b"<?xml version='1.0'?><methodResponse><params>"
 
 FAULT = b"""<?xml version='1.0'?>
@@ -107,7 +120,6 @@ class WubookTimeoutTests(unittest.TestCase):
                 box = finish_within(wubook_api.Wubook, 4)
         self.assertNotIn("exc", box)
         session = box["value"]
-        self.assertEqual(session.returnCode, 0)
         self.assertEqual(session.token, "tok")
         # Two truncated replies, then a valid acquire. No release: the session
         # is not used as a context manager.
@@ -137,18 +149,18 @@ class WubookTimeoutTests(unittest.TestCase):
         self.assertEqual(server.requests, 2)
 
     def test_upload_retries_truncated_xml_then_releases(self):
-        with ScriptedServer([OK, TRUNCATED, UPDATED, OK]) as server:
+        with ScriptedServer([OK, PRICES, TRUNCATED, UPDATED, OK]) as server:
             with wubook_env(server.url, RPC_TIMEOUT=2, RPC_ATTEMPTS=3):
                 box = finish_within(
                     lambda: wubook_api.upload_prices("29/10/2026", {"1": [80]}),
                     4,
                 )
         self.assertNotIn("exc", box, getattr(box.get("exc"), "args", box))
-        # acquire, failed update, retried update, release
-        self.assertEqual(server.requests, 4)
+        # acquire, read prices, failed update, retried update, release
+        self.assertEqual(server.requests, 5)
 
     def test_release_stall_does_not_hang_or_raise(self):
-        with ScriptedServer([OK, UPDATED, None]) as server:
+        with ScriptedServer([OK, PRICES, UPDATED, None]) as server:
             with wubook_env(server.url, RPC_TIMEOUT=0.5, RPC_ATTEMPTS=1):
                 started = time.monotonic()
                 box = finish_within(
@@ -158,7 +170,7 @@ class WubookTimeoutTests(unittest.TestCase):
                 elapsed = time.monotonic() - started
         self.assertNotIn("exc", box, box.get("exc"))
         self.assertGreaterEqual(elapsed, 0.4)
-        self.assertEqual(server.requests, 3)
+        self.assertEqual(server.requests, 4)
 
     def test_next_cycle_works_after_timeout(self):
         with ScriptedServer([None]) as stalled:

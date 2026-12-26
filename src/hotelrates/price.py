@@ -64,23 +64,17 @@
 
 
 
-import sys, os
-
-C = os.path.abspath(os.path.dirname(__file__))
+import json
+import os
 
 import numpy as np
 import pandas as pd
-from functools import reduce
-from datetime import date
 import yaml
-import gspread
-from gspread_dataframe import get_as_dataframe, set_with_dataframe
-from .adapters import sheets as ss
-import json
-from .adapters.sheets import load_df
-from .paths import REPO_ROOT
-
 from loguru import logger
+
+from .adapters.sheets import describe_dates, export_values, load_df
+from .limits import MAX_PRICE, MIN_PRICE, outliers
+from .paths import REPO_ROOT
 
 YAML_HOTELS = os.path.join(REPO_ROOT, "hotels.yml")
 
@@ -91,18 +85,21 @@ SHORT_TO_ID = {
     for hotel in HOTELS.values()
 }
 SHORT_NAMES = [data['short'] for data in HOTELS.values()]
-WORKSHEET = ss.client.open("Prix Aroma").worksheet("Feuille1")
 
 def calcul_price(ecart_TO, echelle_a_comparer:list):
-    if not echelle_a_comparer:
-        raise ValueError("echelle_a_comparer vide")
+    """Prix entre le moins cher (écart -25) et le plus cher (écart +15) de l'échelle.
+
+    NaN si l'écart est inconnu ou si l'échelle n'a aucun prix.
+    """
     echelle_a_comparer = [
         x for x in echelle_a_comparer
         if isinstance(x, (int, float)) and not np.isnan(x)
     ]
+    if not echelle_a_comparer or np.isnan(ecart_TO):
+        return np.nan
     # echelle_a_comparer: prix des concurrent
     ecarts = np.linspace(-25, 15, len(echelle_a_comparer)).tolist()
-    prix_conseille = max(45, np.interp(ecart_TO, ecarts, sorted(echelle_a_comparer)))
+    prix_conseille = max(MIN_PRICE, np.interp(ecart_TO, ecarts, sorted(echelle_a_comparer)))
     return prix_conseille
 
 def calcul_ecart(jours_restants, libre, dispo):
@@ -166,70 +163,73 @@ def evaluer_performance_booking(jours_restants, to_actuel):
     return statut, round(target_to, 1), action, facteur_prix, round(ecart, 0)
 
 
+def prix_concurrents(df):
+    """Prix des concurrents sans valeur aberrante, les trous étant comblés par la nuit voisine."""
+    absents = [name for name in SHORT_NAMES if name not in df.columns]
+    if absents:
+        logger.warning(f"Concurrents de hotels.yml sans colonne dans le Sheet: {', '.join(absents)}")
+    presents = [name for name in SHORT_NAMES if name in df.columns]
+    prix = df[presents].apply(pd.to_numeric, errors="coerce")
+    aberrants = outliers(prix)
+    for hotel in presents:
+        if aberrants[hotel].any():
+            logger.warning(f"{hotel}: prix aberrant ignoré le {describe_dates(df.index[aberrants[hotel]])}")
+    return prix.mask(aberrants).ffill().bfill()
+
+
+def prix_selon_maj(maj, ecart_TO, concurrents):
+    """Prix d'une nuit selon la colonne `maj`. NaN : garder le prix en place.
+
+    vide : suit les concurrents
+    nombre : idem, puis N % : 10 -> prix * 1.10
+    liste : [75, 100, 150] -> ignore le prix des concurrents, utilise la liste à la place
+    autre texte ("non") : prix figé
+    """
+    texte = "" if pd.isna(maj) else str(maj).strip()
+    if texte.startswith("["):
+        try:
+            return calcul_price(ecart_TO, json.loads(texte))
+        except ValueError:  # liste mal écrite
+            return np.nan
+    pourcentage = pd.to_numeric(texte or 0, errors="coerce")
+    return (1 + pourcentage / 100) * calcul_price(ecart_TO, concurrents)
+
+
 def calcul_price_df(df):
+    """Remplit `ecart_TO` et `Aroma`. Une nuit impossible à calculer garde son prix."""
     now = pd.Timestamp.now().normalize()
-    df["ecart_TO"] = df.apply(lambda row: calcul_ecart((row.name-now).days, row["Libre"], row["Dispo"]), axis=1)
-    
-    # On remplie les prix manquants des concurrents
-    df2 = df.copy()
-    df2[list(SHORT_NAMES)] = df2[list(SHORT_NAMES)].ffill().bfill()
+    occupation = df[["Libre", "Dispo"]].apply(pd.to_numeric, errors="coerce")
+    df["ecart_TO"] = [
+        calcul_ecart((nuit - now).days, libre, dispo)
+        for nuit, libre, dispo in occupation.itertuples()
+    ]
+    concurrents = prix_concurrents(df)
+    prix = pd.Series(
+        [
+            prix_selon_maj(maj, ecart_TO, concurrents.loc[nuit].tolist())
+            for nuit, maj, ecart_TO in zip(df.index, df["maj"], df["ecart_TO"])
+        ],
+        index=df.index,
+        dtype=float,
+    ).clip(upper=MAX_PRICE).round(2)
 
-    mask_maj_vide = df2["maj"].isna()
-    mask_maj_is_number = pd.to_numeric(df2["maj"], errors="coerce").notna()
-    mask_maj_is_list = (df2["maj"].str.startswith("[", na=False)) & (df2["maj"].str.endswith("]", na=False))
-
-    # Calcul du prix pour les lignes sans "maj"
-    df2.loc[mask_maj_vide, "Aroma"] = df2[mask_maj_vide].apply(
-        lambda row: calcul_price(
-            row["ecart_TO"], 
-            row[list(SHORT_NAMES)].tolist()
-        ), axis=1
-    )
-    # Calcul du prix pour les lignes avec "maj" nombre: 10 -> +10% -> prix * 1.10
-    df2.loc[mask_maj_is_number, "Aroma"] = df2[mask_maj_is_number].apply(
-        lambda row: (1 + pd.to_numeric(row["maj"]) / 100) * calcul_price(
-            row["ecart_TO"], 
-            row[list(SHORT_NAMES)].tolist()
-        ), axis=1
-    )
-
-    # Calcul du prix pour les lignes avec "maj" liste: [75, 100, 150] -> ignore le prix des concurrents, utilise la liste à la place.
-    df2.loc[mask_maj_is_list, "Aroma"] = df2[mask_maj_is_list].apply(
-        lambda row: calcul_price(
-            row["ecart_TO"], 
-            json.loads(row["maj"])
-        ), axis=1
-    )
-    
-    df["Aroma"] = df2["Aroma"]
+    fige = df["maj"].astype(str).str.strip().str.lower() == "non"
+    a_verifier = df.index[prix.isna() & ~fige]
+    if len(a_verifier):
+        logger.warning(
+            "Prix laissé tel quel, vérifier Dispo, Libre, maj et les concurrents: "
+            f"{describe_dates(a_verifier)}"
+        )
+    df["Aroma"] = prix.where(prix.notna(), df["Aroma"])
     return df
 
 
-
-def export_price(df):
-    headers = WORKSHEET.row_values(1)
-    EXPORT_HEADERS = ["Aroma", "ecart_TO"]
-    for header in EXPORT_HEADERS:
-        try:
-            col_index = headers.index(header) + 1
-        except ValueError:
-            print(f"Column {header} not found in the Sheet!")
-            continue
-        df_subset = df[[header]]
-        set_with_dataframe(
-            WORKSHEET, 
-            df_subset, 
-            row=1, 
-            col=col_index, 
-            include_index=False, 
-            resize=False
-        )
+def export_price(sheet_key, df):
+    export_values(sheet_key, df[["Aroma", "ecart_TO"]])
 
 
 if __name__ == "__main__":
     sheet_key = "10vet57RQGSTB2SLOLhwJPehER9nU6gixURsYHv6NULU"
     df = load_df(sheet_key)
     calcul_price_df(df)
-    export_price(df)
-
-
+    export_price(sheet_key, df)

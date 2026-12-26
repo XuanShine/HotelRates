@@ -47,10 +47,20 @@ def setup_logging():
         level=log_level,
         format="<green>{time:YYYY-MM-DD HH:mm:ss}</green> | <level>{level: <8}</level> | <cyan>{name}</cyan>:<cyan>{function}</cyan>:<cyan>{line}</cyan> - <level>{message}</level>",
         colorize=True,
-        enqueue=True  # Important pour Docker : gère les logs de manière asynchrone (thread-safe)
+        enqueue=True,  # Important pour Docker : gère les logs de manière asynchrone (thread-safe)
+        diagnose=False  # Sinon une erreur WuBook affiche le mot de passe et la clé dans les logs
     )
 
 
+# Une page web figée peut bloquer une tâche sans fin, et toutes les autres avec elle.
+# Au-delà de ce délai, le processus s'arrête et Docker le relance (restart: unless-stopped).
+MAX_JOB_SECONDS = float(os.getenv("MAX_JOB_SECONDS", "3600"))
+
+
+def _stop_stuck_process(name):
+    logger.critical(f"{name} stuck for {MAX_JOB_SECONDS:g} s: stopping the process")
+    logger.complete()
+    os._exit(1)
 
 
 # --- The Parallel Wrapper ---
@@ -76,32 +86,31 @@ def run_threaded(job_func):
 def schedule_fill_one_missing_price_random(sheet_key):
     logger.info(f"fill_one_missing_price_random... (key:{sheet_key})")
     df, trip_key = veille_competitive.load_df_and_concurrents(sheet_key)
-    veille_competitive.fill_one_missing_price(df, trip_key, random=True)
-    veille_competitive.export_df(sheet_key, df, trip_key)
+    prices = veille_competitive.fill_one_missing_price(df, trip_key, random=True)
+    sheets.export_values(sheet_key, prices)
     logger.info("fill_one_missing_price_random... DONE")
     
 @logger.catch
 def schedule_fill_one_missing_price(sheet_key):
     logger.info(f"fill_one_missing_price... (key:{sheet_key})")
     df, trip_key = veille_competitive.load_df_and_concurrents(sheet_key)
-    veille_competitive.fill_one_missing_price(df, trip_key, random=False)
-    veille_competitive.export_df(sheet_key, df, trip_key)
+    prices = veille_competitive.fill_one_missing_price(df, trip_key, random=False)
+    sheets.export_values(sheet_key, prices)
     logger.info("fill_one_missing_price... DONE")
 
 @logger.catch
 def schedule_find_price_today(sheet_key):
     logger.info(f"find_price_today... (key: {sheet_key})")
-    df, trip_key = veille_competitive.load_df_and_concurrents(sheet_key)
-    veille_competitive.find_price(df, trip_key)
-    veille_competitive.export_df(sheet_key, df, trip_key)
+    _, trip_key = veille_competitive.load_df_and_concurrents(sheet_key)
+    sheets.export_values(sheet_key, veille_competitive.find_price(trip_key))
     logger.info("find_price_today... DONE")
 
 @logger.catch
 def schedule_update_random_price(sheet_key, days):
     logger.info(f"update_random_price... (key:{sheet_key}, days:{days})")
     df, trip_key = veille_competitive.load_df_and_concurrents(sheet_key)
-    veille_competitive.update_random_price(df, trip_key, days)
-    veille_competitive.export_df(sheet_key, df, trip_key)
+    prices = veille_competitive.update_random_price(df, trip_key, days)
+    sheets.export_values(sheet_key, prices)
     logger.info("update_random_price... DONE")
 
 
@@ -115,14 +124,14 @@ def yield_revenue(sheet_key):
     # Calcul du prix
     df = sheets.load_df(sheet_key)
     price.calcul_price_df(df)
-    price.export_price(df)
+    price.export_price(sheet_key, df)
     
     # Mise à jour des prix sur ChannelManager
     upload_price(sheet_key)
     logger.info("yield_revenue... DONE")
 
 
-@logger.catch
+# Sans @logger.catch, comme upload_price : un échec doit arrêter yield_revenue.
 def get_disponibilite(sheet_key):
     # TODO
     logger.info(f"get_disponibilite... (key: {sheet_key})")
@@ -133,11 +142,10 @@ def get_disponibilite(sheet_key):
     logger.info("get_disponibilite... DONE")
 
 
-@logger.catch
 def upload_price(sheet_key):
     # TODO
     logger.info(f"upload_price... (key: {sheet_key})")
-    df = internetPrice.load_df2()
+    df = sheets.load_df(sheet_key, "Feuille2")
     internetPrice.upload_prices_df(df)
     logger.info("upload_price... DONE")
     
@@ -145,9 +153,9 @@ def upload_price(sheet_key):
 def watch_config(sheet_key, data_client):
     try:
         config_data = config.load_config(sheet_key)
-    except ConnectionError as e:
-        logger.debug(f"ConnectionError while loading config for key {sheet_key}: {e}")
-        logger.info("ConnectionError in watch_config, skipping this run...")
+    except sheets.UNREACHABLE as e:
+        logger.debug(f"Sheets unreachable while loading config for key {sheet_key}: {e}")
+        logger.info("Sheets unreachable in watch_config, skipping this run...")
         return
     if config_data.loc["update_go", "value"]:
         logger.info(f"UPDATE_GO... (key: {sheet_key})")
@@ -165,10 +173,8 @@ def watch_config(sheet_key, data_client):
 def cleanup(sheet_key):
     # TODO: rajouter des dates
     logger.info(f"cleanup... (key: {sheet_key})")
-    df = sheets.load_df(sheet_key)
-    df = sheets.clean_past(df)
-    sheets.export_all_df(sheet_key, df, worksheet="Feuille1")
-    logger.info("cleanup... DONE")
+    removed = sheets.remove_past_rows(sheet_key)
+    logger.info(f"cleanup... DONE ({removed} past night(s) removed)")
 
 
 
@@ -197,10 +203,13 @@ def run_due_jobs():
     """Run every due job. One failure is logged and rescheduled; the rest still run."""
     due = [job for job in schedule.jobs if job.should_run]
     for job in sorted(due):
+        name = getattr(job.job_func, "__name__", repr(job.job_func))
+        alarm = threading.Timer(MAX_JOB_SECONDS, _stop_stuck_process, [name])
+        alarm.daemon = True
+        alarm.start()
         try:
             ret = job.run()
         except Exception:
-            name = getattr(job.job_func, "__name__", repr(job.job_func))
             logger.exception(
                 f"Scheduler job failed ({name}); continuing with the next cycle"
             )
@@ -210,6 +219,8 @@ def run_due_jobs():
             except Exception:
                 logger.exception(f"Could not reschedule job {name} after failure")
             continue
+        finally:
+            alarm.cancel()
         if isinstance(ret, schedule.CancelJob) or ret is schedule.CancelJob:
             schedule.cancel_job(job)
 
@@ -217,6 +228,7 @@ def run_due_jobs():
 def main():
     setup_logging()
     logger.info("Before Scheduler")
+    sheets.get_client()  # des identifiants Google absents ou invalides arrêtent tout de suite
     load_clients()
     logger.info("Scheduler started...")
     while True:

@@ -455,13 +455,14 @@ def update_sheet_prices(days: int = 10, sheet_key: str | None = None, headless: 
     import yaml
 
     from hotelrates.adapters import sheets as ss
+    from hotelrates.limits import MAX_COMPETITOR_PRICE
     from hotelrates.paths import REPO_ROOT
 
     if sheet_key is None:
         with open(os.path.join(REPO_ROOT, "clients.yml"), "r") as handle:
             sheet_key = yaml.safe_load(handle)["Aroma"]["key"]
 
-    worksheet = ss.client.open_by_key(sheet_key).worksheet("Feuille1")
+    worksheet = ss.open_worksheet(sheet_key, "Feuille1")
     headers = worksheet.row_values(1)
     date_labels = worksheet.col_values(1)
     shorts = []
@@ -500,7 +501,7 @@ def update_sheet_prices(days: int = 10, sheet_key: str | None = None, headless: 
                     break
                 for short, hotel in found.items():
                     price = int(hotel.price_eur)
-                    if price <= 0:
+                    if not 0 < price <= MAX_COMPETITOR_PRICE:
                         continue
                     cells.append(gspread.Cell(row=row, col=columns[short], value=price))
                     print(f"{label} {short} {price} ({hotel.name})", flush=True)

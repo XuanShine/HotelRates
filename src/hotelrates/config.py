@@ -13,7 +13,7 @@ import os
 base_dir = os.path.dirname(os.path.abspath(__file__))
 
 def load_config(sheet_key):
-    WORKSHEET = ss.client.open_by_key(sheet_key).worksheet("config")
+    WORKSHEET = ss.open_worksheet(sheet_key, "config")
     df = get_as_dataframe(WORKSHEET, index_col=0, skip_blank_lines=True, evaluate_formulas=True, dtype={'value': object})
     # config['value'] = config["value"].astype('object')
     return df
@@ -22,7 +22,7 @@ def reset_update_go(config):
     config.loc["update_go", "value"] = False
 
 def export_config(sheet_key, df):
-    WORKSHEET = ss.client.open_by_key(sheet_key).worksheet("config")
+    WORKSHEET = ss.open_worksheet(sheet_key, "config")
     set_with_dataframe(
         WORKSHEET,
         df,
@@ -31,7 +31,8 @@ def export_config(sheet_key, df):
 
 
 if __name__ == "__main__":
-    config = load_config("10vet57RQGSTB2SLOLhwJPehER9nU6gixURsYHv6NULU")
+    sheet_key = "10vet57RQGSTB2SLOLhwJPehER9nU6gixURsYHv6NULU"
+    config = load_config(sheet_key)
     if config.loc["update_go", "value"]:
         reset_update_go(config)
-        export_config(config)
+        export_config(sheet_key, config)

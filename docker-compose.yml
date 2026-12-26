@@ -4,8 +4,12 @@ services:
     image: hotelrates:latest
     container_name: hotelrates
     restart: unless-stopped
+    init: true  # récupère les processus Chromium terminés
     env_file:
       - .env
     environment:
       TZ: Europe/Paris
       LOG_LEVEL: INFO
+      # Bornes du prix de vente envoyé à WuBook, en euros (valeurs par défaut)
+      # MIN_PRICE: 45
+      # MAX_PRICE: 600

@@ -8,6 +8,7 @@ import sys
 import time
 import urllib.parse
 from datetime import date, datetime, timedelta
+from itertools import zip_longest
 from xml.parsers.expat import ExpatError
 
 import xmlrpc.client
@@ -55,8 +56,6 @@ user = os.getenv('WUBOOK_USER')
 pkey = os.getenv('WUBOOK_PKEY')
 lcode = os.getenv('WUBOOK_LCODE')
 password = os.getenv('WUBOOK_PASSWORD')
-
-MIN_PRICE = 45
 
 # A stalled WuBook TCP connection used to block the scheduler forever
 # (no socket timeout on xmlrpc.client.ServerProxy).
@@ -192,16 +191,23 @@ def _rpc_call(server, method, *args):
     raise last_exc
 
 
+class WubookError(RuntimeError):
+    """WuBook answered, but refused the request."""
+
+
+def _checked_call(server, method, *args):
+    """Content of the [code, content] reply. Any non-zero code raises WubookError."""
+    code, content = _rpc_call(server, method, *args)
+    if code != 0:
+        raise WubookError(f"WuBook refused {method} (code {code}): {content}")
+    return content
+
+
 class Wubook:
     def __init__(self):
         self.server = _server_proxy(url)
-        self.returnCode, self.token = _rpc_call(
-            self.server, "acquire_token", user, password, pkey
-        )
-        if self.returnCode != 0:
-            logger.warning("Can’t connect to server")
-        else:
-            logger.info("Server connected")
+        self.token = _checked_call(self.server, "acquire_token", user, password, pkey)
+        logger.info("Server connected")
 
     def __enter__(self):
         return self.server, self.token
@@ -212,8 +218,6 @@ class Wubook:
             logger.error(exception_traceback)
         # Release even after a failed call so a timed-out cycle does not leak
         # the token and block the next acquire_token.
-        if self.returnCode != 0:
-            return False
         try:
             self.server.release_token(self.token)
         except Exception as exc:
@@ -236,12 +240,7 @@ def get_avail(dfrom, dto):
     if datetime.strptime(dfrom, "%d/%m/%Y").date() < date.today():
         dfrom = date.today().strftime("%d/%m/%Y")
     with Wubook() as (server, token):
-        return_code, avail = _rpc_call(
-            server, "fetch_rooms_values", token, lcode, dfrom, dto
-        )
-
-    if return_code != 0:
-        raise ConnectionError(f"in get_avail({dfrom}, {dto}) error: {avail}")
+        avail = _checked_call(server, "fetch_rooms_values", token, lcode, dfrom, dto)
 
     dfrom_time = datetime.strptime(dfrom, "%d/%m/%Y")
     dto_time = datetime.strptime(dto, "%d/%m/%Y")
@@ -277,20 +276,62 @@ def get_prices_avail_today():
     return plan_prices, avails
 
 
+def _changed_runs(current, wanted):
+    """Split `wanted` into the [(first day, prices)] to send, given the `current` prices.
+
+    A None in `wanted` is never sent. Changes less than a week apart share one call:
+    WuBook limits both the updated days and the number of calls.
+    """
+    runs = []
+    for day, (old, new) in enumerate(zip_longest(current, wanted)):
+        if new is None or (isinstance(old, (int, float)) and abs(old - new) < 0.005):
+            continue
+        if runs and day - runs[-1][1] <= 7 and None not in wanted[runs[-1][1]:day]:
+            runs[-1][1] = day
+        else:
+            runs.append([day, day])
+    return [(first, wanted[first:last + 1]) for first, last in runs]
+
+
 def upload_prices(dfrom, prices, pid=0):
-    """Upload prices
+    """Upload the prices that differ from the ones in WuBook.
+
+    Sending the whole year every 10 minutes exceeds the anti-flood limit (29 200 updated
+    days per room in 24 h), after which WuBook refuses every update.
+    https://tdocs.wubook.net/wired/policies.html
 
     Args:
         dfrom (str):  Starting Date (european format: 21/12/2021)
-        prices (dict): Keys are Room IDs. Values are array of prices. Prices must be greater than 0.01. 
+        prices (dict): Keys are Room IDs. Values are array of prices, one per day.
+                       Prices must be greater than 0.01. None keeps the price in place.
         pid (int, optional): id of the plan prices. Defaults to 0 (Wubook Parity) 
         
         prices = {
             "1": [100, 101, 102],
-            "2": [200, 201, 202]
+            "2": [200, None, 202]
         }
     """
+    first_day = datetime.strptime(dfrom, "%d/%m/%Y")
+
+    def day(offset):
+        return (first_day + timedelta(days=offset)).strftime("%d/%m/%Y")
+
     with Wubook() as (server, token):
-        logger.info(
-            _rpc_call(server, "update_plan_prices", token, lcode, pid, dfrom, prices)
-        )
+        try:
+            current = _checked_call(
+                server, "fetch_plan_prices", token, lcode, pid,
+                dfrom, day(max(map(len, prices.values())) - 1), [int(room) for room in prices],
+            )
+        except WubookError as exc:
+            logger.warning(f"{exc}; sending every price")
+            current = {}
+        for room, wanted in prices.items():
+            runs = _changed_runs(current.get(room, []), wanted)
+            for offset, values in runs:
+                _checked_call(
+                    server, "update_plan_prices", token, lcode, pid, day(offset), {room: values}
+                )
+            logger.info(
+                f"Room {room}: {sum(len(values) for _, values in runs)} price(s) sent "
+                f"in {len(runs)} call(s)"
+            )

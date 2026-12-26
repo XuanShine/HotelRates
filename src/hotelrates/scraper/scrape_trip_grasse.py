@@ -1,9 +1,8 @@
 """
 Scrape les hôtels autour de Grasse sur Trip.com pour une date donnée.
 
-Ce script utilise requests + BeautifulSoup sur la page de résultats Trip.com,
-qui expose déjà dans le HTML initial les premières cartes hôtel, avec leurs
-prix visibles.
+La page de résultats Trip.com charge ses cartes hôtel en JavaScript : elle est
+ouverte dans Chromium, puis les cartes affichées sont lues dans le DOM.
 
 Usage:
     python scrape_trip_grasse.py --checkin 2026-07-31
@@ -20,9 +19,9 @@ import re
 import sys
 from dataclasses import dataclass
 from datetime import date, datetime, timedelta
+from urllib.parse import urlencode
 
-import requests
-from bs4 import BeautifulSoup, Tag
+from playwright.sync_api import Error as PlaywrightError, Page, sync_playwright
 
 TRIP_SEARCH_URL = "https://fr.trip.com/hotels/list"
 
@@ -44,22 +43,17 @@ SEARCH_PARAMS = {
     "old": "1",
 }
 
-HEADERS = {
-    "User-Agent": (
-        "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
-        "(KHTML, like Gecko) Chrome/128.0.0.0 Safari/537.36"
-    ),
-    "Accept-Language": "fr-FR,fr;q=0.9",
-}
+USER_AGENT = (
+    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
+    "(KHTML, like Gecko) Chrome/128.0.0.0 Safari/537.36"
+)
 
 
 @dataclass
 class HotelPrice:
     name: str
     area: str
-    price_eur: float
-    taxes_fees_eur: float | None
-    total_eur: float | None
+    price_eur: float  # taxes et frais inclus
 
 
 def parse_args() -> argparse.Namespace:
@@ -95,110 +89,28 @@ def build_params(checkin: date, checkout: date, adults: int, rooms: int) -> dict
     return params
 
 
-def parse_euro_amounts(text: str) -> list[float]:
-    amounts = []
-    for match in re.findall(r"(\d[\d\s.,]*)\s*€", text.replace("\xa0", " ")):
-        normalized = match.replace(" ", "").replace(",", ".")
-        try:
-            amounts.append(float(normalized))
-        except ValueError:
-            continue
-    return amounts
+def parse_euros(text: str) -> float | None:
+    """« 1 234 € » -> 1234.0. None si le texte n'est pas un prix en euros."""
+    match = re.fullmatch(r"(\d+(?:[.,]\d{1,2})?)€", re.sub(r"\s", "", text))
+    return float(match.group(1).replace(",", ".")) if match else None
 
 
-def parse_area(text: str) -> str:
-    match = re.search(r"À proximité de\s+(.+?)\s+Afficher sur la carte", text)
-    if match:
-        return match.group(1).strip()
-    return ""
-
-
-def parse_price_block(text: str) -> tuple[float | None, float | None, float | None]:
-    amounts = parse_euro_amounts(text)
-    if not amounts:
-        return None, None, None
-    if len(amounts) == 1:
-        return amounts[0], None, amounts[0]
-
-    taxes_match = re.search(r"\+\s*(\d[\d\s.,]*)\s*€\s*taxes et frais", text)
-    taxes = None
-    if taxes_match:
-        taxes_list = parse_euro_amounts(taxes_match.group(0))
-        taxes = taxes_list[0] if taxes_list else None
-
-    price = amounts[-2] if taxes is not None and len(amounts) >= 2 else amounts[-1]
-    total = price + taxes if taxes is not None else price
-    return price, taxes, total
-
-
-def extract_hotels_from_html(html: str, limit: int) -> list[HotelPrice]:
-    hotels: list[HotelPrice] = []
-
-    pattern = re.compile(
-        r'class="hotel-info".*?class="hotelName">(?P<name>[^<]+)</span>'
-        r'(?P<info>.*?)class="room-right">(?P<room_right>.*?)</div></div></div></div>',
-        re.S,
+def extract_cards(page: Page) -> list[HotelPrice]:
+    cards = page.evaluate(
+        """
+        () => Array.from(document.querySelectorAll('.list-item'), (card) => {
+            const text = (selector) => card.querySelector(selector)?.textContent.trim() || '';
+            const area = Array.from(card.querySelectorAll('.position-desc'), (el) => el.textContent.trim());
+            // .sale est le prix à payer. Un éventuel prix barré est à côté.
+            return { name: text('.hotelName'), area: area.join(' '), price: text('.room-price .sale') };
+        })
+        """
     )
-
-    for match in pattern.finditer(html):
-        name = match.group("name").strip()
-        info_text = BeautifulSoup(match.group("info"), "html.parser").get_text(" ", strip=True)
-        room_text = BeautifulSoup(match.group("room_right"), "html.parser").get_text(" ", strip=True)
-
-        price, taxes, total = parse_price_block(room_text)
-        if price is None:
-            continue
-
-        hotels.append(
-            HotelPrice(
-                name=name,
-                area=parse_area(info_text),
-                price_eur=price,
-                taxes_fees_eur=taxes,
-                total_eur=total,
-            )
-        )
-
-        if len(hotels) >= limit:
-            break
-
-    return hotels
-
-
-def extract_hotels_from_soup(soup: BeautifulSoup, limit: int) -> list[HotelPrice]:
-    hotels: list[HotelPrice] = []
-
-    for info in soup.select("div.hotel-info"):
-        if not isinstance(info, Tag):
-            continue
-        name_tag = info.select_one("span.hotelName")
-        if name_tag is None:
-            continue
-
-        card_text = info.get_text(" ", strip=True)
-        room_right = info.parent.select_one("div.room-right") if info.parent else None
-        if room_right is None:
-            continue
-
-        price_text = room_right.get_text(" ", strip=True)
-        price, taxes, total = parse_price_block(price_text)
-        if price is None:
-            continue
-
-        hotels.append(
-            HotelPrice(
-                name=name_tag.get_text(" ", strip=True),
-                area=parse_area(card_text),
-                price_eur=price,
-                taxes_fees_eur=taxes,
-                total_eur=total,
-            )
-        )
-
-        if len(hotels) >= limit:
-            break
-
-    return hotels
+    return [
+        HotelPrice(name=card["name"], area=card["area"], price_eur=price)
+        for card in cards
+        if card["name"] and (price := parse_euros(card["price"])) is not None
+    ]
 
 
 def scrape_trip_grasse(
@@ -209,35 +121,29 @@ def scrape_trip_grasse(
     limit: int = 10,
     timeout: float = 20,
 ) -> list[HotelPrice]:
-    response = requests.get(
-        TRIP_SEARCH_URL,
-        params=build_params(checkin, checkout, adults, rooms),
-        headers=HEADERS,
-        timeout=timeout,
-    )
-    response.raise_for_status()
-
-    soup = BeautifulSoup(response.text, "html.parser")
-    hotels = extract_hotels_from_soup(soup, limit)
-    if hotels:
-        return hotels
-    return extract_hotels_from_html(response.text, limit)
+    url = f"{TRIP_SEARCH_URL}?{urlencode(build_params(checkin, checkout, adults, rooms))}"
+    with sync_playwright() as playwright:
+        browser = playwright.chromium.launch()
+        try:
+            page = browser.new_page(
+                user_agent=USER_AGENT,
+                locale="fr-FR",
+                viewport={"width": 1400, "height": 900},
+            )
+            page.goto(url, wait_until="domcontentloaded", timeout=timeout * 1000)
+            page.wait_for_selector(".list-item .room-price .sale", timeout=timeout * 1000)
+            page.wait_for_timeout(1500)  # les prix suivants
+            return extract_cards(page)[:limit]
+        finally:
+            browser.close()
 
 
 def write_csv(path: str, hotels: list[HotelPrice]) -> None:
     with open(path, "w", newline="", encoding="utf-8") as file_obj:
         writer = csv.writer(file_obj)
-        writer.writerow(["hotel", "zone", "prix_eur", "taxes_frais_eur", "total_eur"])
+        writer.writerow(["hotel", "zone", "prix_eur"])
         for hotel in hotels:
-            writer.writerow(
-                [
-                    hotel.name,
-                    hotel.area,
-                    hotel.price_eur,
-                    hotel.taxes_fees_eur if hotel.taxes_fees_eur is not None else "",
-                    hotel.total_eur if hotel.total_eur is not None else "",
-                ]
-            )
+            writer.writerow([hotel.name, hotel.area, hotel.price_eur])
 
 
 def main() -> None:
@@ -262,8 +168,8 @@ def main() -> None:
             rooms=args.rooms,
             limit=args.limit,
         )
-    except requests.RequestException as exc:
-        print(f"Erreur réseau: {exc}", file=sys.stderr)
+    except PlaywrightError as exc:
+        print(f"Erreur: {exc}", file=sys.stderr)
         sys.exit(1)
 
     if not hotels:

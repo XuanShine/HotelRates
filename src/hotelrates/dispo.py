@@ -1,36 +1,13 @@
-import sys, os
+from datetime import date, timedelta
 
-C = os.path.abspath(os.path.dirname("__file__"))
-
-import numpy as np
 import pandas as pd
-from functools import reduce
-from datetime import date
-import gspread
-from gspread_dataframe import get_as_dataframe, set_with_dataframe
-from .adapters import sheets as ss
-from datetime import timedelta
-from .adapters.sheets import load_df
-from loguru import logger
 
+from .adapters.sheets import export_values, load_df
 from .wubook_api import get_avail, REAL_ROOMS
 
+
 def export_dispo(sheet_key, df):
-    WORKSHEET = ss.client.open_by_key(sheet_key).worksheet("Feuille1")
-    headers = WORKSHEET.row_values(1)
-    try:
-        col_index = headers.index("Libre") + 1
-    except ValueError:
-        logger.error(f"Column Libre not found in the Sheet!")
-    df_subset = df[["Libre"]]
-    set_with_dataframe(
-        WORKSHEET, 
-        df_subset, 
-        row=1, 
-        col=col_index, 
-        include_index=False, 
-        resize=False
-    )
+    export_values(sheet_key, df[["Libre"]])
 
 
 def get_df_dispo():
@@ -58,10 +35,8 @@ def add_dispo_to_df(df, df_dispo, df_entete="Libre", df_dispo_entete="Total"):
     return df
 
 if __name__ == "__main__":
-    df_dispo = get_df_dispo()
-    df = load_df()
-    df = add_dispo_to_df(df, df_dispo)
-    export_dispo(df)
-    
-
+    sheet_key = "10vet57RQGSTB2SLOLhwJPehER9nU6gixURsYHv6NULU"
+    df = load_df(sheet_key)
+    df = add_dispo_to_df(df, get_df_dispo())
+    export_dispo(sheet_key, df)
 

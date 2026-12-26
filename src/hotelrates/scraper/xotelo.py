@@ -1,19 +1,13 @@
-import sys, os
-import traceback
-from datetime import datetime, timedelta, date
+from datetime import date, timedelta
+
 import httpx
-import time
-import numpy as np
-
 from loguru import logger
-
-C = os.path.abspath(os.path.dirname(__file__))
-sys.path.append(os.path.join(C, "."))
 
 r = httpx.Client()
 
 def cost(hotel_key, date):
-    """date: datetime"""
+    """Prix le plus bas, taxes comprises, tous sites confondus. 0 si aucun.
+    date: datetime"""
     url_base = "https://data.xotelo.com/api/rates"
     query = {
         "hotel_key": hotel_key,
@@ -30,14 +24,12 @@ def cost(hotel_key, date):
         logger.error(f"Erreur HTTP {e.response.status_code} pour l'URL {e.request.url}")
         return 0
     except Exception as e:
-        logger.error(traceback.print_exc())
-        return 0
-    if not data:
+        logger.error(f"Réponse Xotelo inexploitable pour {hotel_key}: {e!r}")
         return 0
     logger.debug(f"data: {data}")
-    minCost  = min(data, key=(lambda site: site.get('rate') or 0), default=0)
-    minCost = (minCost.get('rate') or 0) + (minCost.get('tax') or 0)
-    return int(minCost)
+    # Un site sans prix (rate absent ou nul) ne doit pas passer pour le moins cher.
+    prices = [site['rate'] + (site.get('tax') or 0) for site in data or [] if site.get('rate')]
+    return int(min(prices, default=0))
 
 
 def get_price(hotel_key, start, end):

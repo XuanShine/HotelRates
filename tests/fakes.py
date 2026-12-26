@@ -1,0 +1,158 @@
+"""In-memory stand-ins for the Google Sheet and the WuBook account."""
+import threading
+from contextlib import contextmanager
+from datetime import datetime, timedelta
+from types import SimpleNamespace
+from unittest.mock import patch
+from xmlrpc.server import SimpleXMLRPCServer
+
+from gspread.utils import a1_to_rowcol
+from loguru import logger
+
+from hotelrates import wubook_api
+from hotelrates.adapters import sheets
+
+
+def night(offset):
+    """The night `offset` days from today, as the Sheet displays it."""
+    return (datetime.now() + timedelta(days=offset)).strftime("%d/%m/%Y")
+
+
+def _without_trailing(items, is_blank):
+    items = list(items)
+    while items and is_blank(items[-1]):
+        items.pop()
+    return items
+
+
+class FakeWorksheet:
+    """The gspread.Worksheet methods the project uses, on a list of rows."""
+
+    def __init__(self, title, grid):
+        self.title = title
+        self.grid = [list(row) for row in grid]
+        self.written = []  # (row, col) of every cell sent, 1-based
+        self.spreadsheet = SimpleNamespace(
+            values_get=lambda *args, **kwargs: {"values": self.get()}
+        )
+
+    row_count = property(lambda self: len(self.grid))
+    col_count = property(lambda self: max(map(len, self.grid)))
+
+    def get(self, **options):
+        # Like the API, leave out trailing blank cells and trailing blank rows.
+        rows = [_without_trailing(row, lambda value: value == "") for row in self.grid]
+        return _without_trailing(rows, lambda row: not row)
+
+    def get_all_values(self):
+        return [[str(value) for value in row] for row in self.grid]
+
+    def row_values(self, row):
+        return _without_trailing(self.grid[row - 1], lambda value: value == "")
+
+    def add_cols(self, count):
+        pass
+
+    def update_cell(self, row, col, value):
+        line = self.grid[row - 1]
+        line += [""] * (col - len(line))
+        line[col - 1] = value
+        self.written.append((row, col))
+
+    def update_cells(self, cells, **options):
+        for cell in cells:
+            self.update_cell(cell.row, cell.col, cell.value)
+
+    def update(self, values, range_name, **options):
+        first_row, first_col = a1_to_rowcol(range_name)
+        for row, line in enumerate(values, first_row):
+            for col, value in enumerate(line, first_col):
+                self.update_cell(row, col, value)
+
+    def column(self, name):
+        """{date: value} of one column."""
+        col = self.grid[0].index(name)
+        return {row[0]: row[col] if col < len(row) else "" for row in self.grid[1:] if row}
+
+
+def use_worksheets(*worksheets):
+    """Make the project read and write these worksheets."""
+    by_title = {worksheet.title: worksheet for worksheet in worksheets}
+    return patch.object(sheets, "open_worksheet", lambda sheet_key, title: by_title[title])
+
+
+class FakeWubook:
+    """A WuBook account behind a real XML-RPC server. Inside `with`, the project uses it."""
+
+    def __init__(self, free_rooms=32):
+        self.free_rooms = free_rooms
+        self.prices = {}  # {(room, date): price}
+        self.updates = []  # (room, first date, prices) of every update
+        self.refusals = {}  # {method: [code, message]}
+
+    def __enter__(self):
+        self._server = SimpleXMLRPCServer(("127.0.0.1", 0), logRequests=False)
+        self._server.register_instance(self)
+        self._thread = threading.Thread(
+            target=self._server.serve_forever, kwargs={"poll_interval": 0.01}, daemon=True
+        )
+        self._thread.start()
+        self._patch = patch.multiple(
+            wubook_api,
+            url=f"http://127.0.0.1:{self._server.server_address[1]}/",
+            user="the-user", password="the-password", pkey="the-pkey", lcode="1",
+            RPC_TIMEOUT=5, RPC_BACKOFF_SECONDS=0,
+        )
+        self._patch.start()
+        return self
+
+    def __exit__(self, *exc_info):
+        self._patch.stop()
+        self._server.shutdown()
+        self._server.server_close()
+        self._thread.join()
+
+    def _dispatch(self, method, params):
+        return self.refusals.get(method) or [0, getattr(self, method)(*params)]
+
+    def acquire_token(self, user, password, pkey):
+        return "token"
+
+    def release_token(self, token):
+        return ""
+
+    def fetch_rooms_values(self, token, lcode, dfrom, dto):
+        free = {"329039": self.free_rooms}
+        days = len(self._days(dfrom, dto))
+        return {room: [{"avail": free.get(room, 0)}] * days for room in wubook_api.type_room}
+
+    def fetch_plan_prices(self, token, lcode, pid, dfrom, dto, rooms):
+        days = self._days(dfrom, dto)
+        return {str(room): [self.prices.get((str(room), day), 0.0) for day in days] for room in rooms}
+
+    def update_plan_prices(self, token, lcode, pid, dfrom, prices):
+        for room, values in prices.items():
+            self.updates.append((room, dfrom, values))
+            last = datetime.strptime(dfrom, "%d/%m/%Y") + timedelta(days=len(values) - 1)
+            for day, value in zip(self._days(dfrom, last.strftime("%d/%m/%Y")), values):
+                self.prices[room, day] = value
+        return "Ok"
+
+    @staticmethod
+    def _days(dfrom, dto):
+        first, last = (datetime.strptime(day, "%d/%m/%Y") for day in (dfrom, dto))
+        return [
+            (first + timedelta(days=offset)).strftime("%d/%m/%Y")
+            for offset in range((last - first).days + 1)
+        ]
+
+
+@contextmanager
+def captured_logs():
+    """List of the "LEVEL message" lines logged inside `with`."""
+    lines = []
+    handler = logger.add(lines.append, format="{level} {message}", backtrace=False, diagnose=False)
+    try:
+        yield lines
+    finally:
+        logger.remove(handler)
