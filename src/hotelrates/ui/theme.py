@@ -25,6 +25,7 @@ PAGES = {
     "/dashboard-3": ("Dashboard 3", "linear_scale"),
     "/prix": ("Prix", "sell"),
     "/historique": ("Historique", "show_chart"),
+    "/evenements": ("Événements", "event"),
     "/automate": ("Automate", "smart_toy"),
 }
 SETTINGS_PAGES = {
@@ -67,6 +68,10 @@ body { font-family: "Inter", "Segoe UI", system-ui, sans-serif; font-size: 14px;
 @media (max-width: 1599px) {
   nav .nav { padding: 6px 8px; }
   nav .nav .q-icon { display: none; }
+}
+@media (min-width: 1280px) and (max-width: 1359px) {
+  nav .nav { padding-inline: 5px; }
+  header.q-header { column-gap: 8px; }
 }
 @media (max-width: 639px) {
   nav .nav { padding: 6px 5px; font-size: 13px; }
