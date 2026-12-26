@@ -91,6 +91,39 @@ class PagesTests(unittest.IsolatedAsyncioTestCase):
                 response = await user.http_client.get(path)
                 self.assertEqual((response.status_code, response.headers["location"]), (307, "/login"), path)
 
+    async def test_api_authentication(self):
+        with patch.dict(os.environ, API_TOKEN="secret-token"):
+            async with self.user(log_in=False) as user:
+                # Without token or session: 401 JSON, never a redirect.
+                for path in ("/api/prix", "/api/hotels", "/api/docs"):
+                    response = await user.http_client.get(path)
+                    self.assertEqual(response.status_code, 401, path)
+                    self.assertEqual(response.headers.get("www-authenticate"), "Bearer")
+                    self.assertIn("detail", response.json())
+
+                # Wrong token -> 401.
+                response = await user.http_client.get("/api/prix", headers={"Authorization": "Bearer wrong"})
+                self.assertEqual(response.status_code, 401)
+
+                # Valid token -> 200 on API, never opens web pages or /apixyz.
+                headers = {"Authorization": "Bearer secret-token"}
+                self.assertEqual((await user.http_client.get("/api/prix", headers=headers)).status_code, 200)
+                self.assertEqual((await user.http_client.get("/api/hotels", headers=headers)).status_code, 200)
+                for path in ("/", "/historique", "/apixyz"):
+                    response = await user.http_client.get(path, headers=headers)
+                    self.assertEqual((response.status_code, response.headers["location"]), (307, "/login"), path)
+
+        # Empty API_TOKEN refuses even an empty Bearer header.
+        with patch.dict(os.environ, API_TOKEN=""):
+            async with self.user(log_in=False) as user:
+                response = await user.http_client.get("/api/prix", headers={"Authorization": "Bearer "})
+                self.assertEqual(response.status_code, 401)
+
+        # Logged-in session can access the API and its documentation.
+        async with self.user() as user:
+            self.assertEqual((await user.http_client.get("/api/prix")).status_code, 200)
+            self.assertEqual((await user.http_client.get("/api/docs")).status_code, 200)
+
     async def test_the_interface_stays_closed_until_a_password_is_chosen(self):
         with patch.dict(os.environ, UI_PASSWORD=""):
             async with self.user(log_in=False) as user:
@@ -162,6 +195,14 @@ class PagesTests(unittest.IsolatedAsyncioTestCase):
                 await user.should_see("Google Sheet illisible", retries=20)
                 await user.should_see("Google est injoignable")
 
+    async def test_night_dialog_shows_dash_for_no_offer(self):
+        with patch.object(history, "_now", return_value=f"{TODAY:%Y-%m-%d} 14:20:00"):
+            history.save_competitor_price(iso(0), "Casabella", None, "xotelo")
+        async with self.user() as user:
+            await self.open_night(user, 0)
+            await user.should_see(f"Xotelo, {TODAY:%d/%m} à 14:20")
+            await user.should_not_see("aucune offre")
+
     async def test_history(self):
         async with self.user() as user:
             await user.open("/historique")
@@ -171,17 +212,69 @@ class PagesTests(unittest.IsolatedAsyncioTestCase):
                 with patch.object(history, "_now", return_value=f"{TODAY - pd.Timedelta(days=days_ago):%Y-%m-%d} 08:00:00"):
                     history.save_competitor_price(iso(1), "LaPoste", value, "xotelo")
                     history.save_competitor_price(iso(1), "IbisCannes", 60, "agoda")
-            history.save_competitor_price(iso(1 - 364), "LaPoste", 66, "xotelo")
+            with patch.object(history, "_now", return_value=f"{TODAY:%Y-%m-%d} 09:00:00"):
+                history.save_competitor_price(iso(1), "IbisCannes", None, "xotelo")  # latest reading: no offer
+                history.save_competitor_price(iso(1 - 364), "LaPoste", 66, "xotelo")
+                history.save_prices_by_adults(iso(1), [("LaPoste", 3, 125), ("Aroma", 2, 93), ("Aroma", 3, 130)])
+            with patch.object(history, "_now", return_value=f"{TODAY:%Y-%m-%d} 09:05:00"):
+                history.save_my_prices(pd.DataFrame({"Aroma": [88], "Libre": [15], "Dispo": [32]}, index=[TODAY + pd.Timedelta(days=1)]))
+
             await user.open("/historique")
             await user.should_see(ui.table, retries=20)
-            await user.should_see("7 prix de concurrents")
+            await user.should_see("12 relevés depuis")
+            await user.should_see("Documentation de l'API")
             row = self.table(user).rows[1]
             self.assertEqual((row["night"], row["current"]["text"], row["before"]["text"]), (iso(1), "75", "66"))
             shown = [(row[column["name"]] or {}).get("way") for column in self.table(user).columns[3:]]
             self.assertEqual(shown, ["", "up", "down"])
 
+            # IbisCannes: latest reading is no offer -> "Prix actuel" is "–" with date tip, today's cell is "–" with "Aucune offre".
+            hotel_select, = user.find(marker="hotel").elements
+            hotel_select.set_value("IbisCannes")
+            await user.should_see("IbisCannes, 2 adultes : prix de chaque nuit au fil des relevés", retries=20)
+            ibis_row = self.table(user).rows[1]
+            self.assertEqual(ibis_row["current"], {"text": "–", "way": "", "tip": f"Aucune offre le {TODAY:%d/%m/%Y}"})
+            today_col = self.table(user).columns[-1]["name"]
+            self.assertEqual(ibis_row[today_col], {"text": "–", "way": "", "tip": "Aucune offre"})
+            self.assertIsNone(self.table(user).rows[0].get(today_col))  # no reading for night 0
+
+            # Switch back to LaPoste, then adults to 3 -> shows 125 for LaPoste.
+            hotel_select.set_value("LaPoste")
+            await user.should_see("LaPoste, 2 adultes : prix de chaque nuit au fil des relevés", retries=20)
+            adults_select, = user.find(marker="adults").elements
+            adults_select.set_value(3)
+            await user.should_see("LaPoste, 3 adultes : prix de chaque nuit au fil des relevés", retries=20)
+            self.assertEqual(self.table(user).rows[1]["current"]["text"], "125")
+
+            # Switch hotel to Aroma (prix envoyé à WuBook) -> resets adults to 2 and disables it, shows 88.
+            hotel_select.set_value("wubook")
+            await user.should_see("Aroma (prix envoyé à WuBook), 2 adultes", retries=20)
+            self.assertEqual(adults_select.value, 2)
+            self.assertFalse(adults_select.enabled)
+            self.assertEqual(self.table(user).rows[1]["current"]["text"], "88")
+
+            # Switch hotel to Aroma (prix public) -> re-enables adults, shows 93 (2 adults) and 130 (3 adults).
+            hotel_select.set_value("Aroma")
+            await user.should_see("Aroma (prix public), 2 adultes", retries=20)
+            self.assertTrue(adults_select.enabled)
+            self.assertEqual(self.table(user).rows[1]["current"]["text"], "93")
+            adults_select.set_value(3)
+            await user.should_see("Aroma (prix public), 3 adultes", retries=20)
+            self.assertEqual(self.table(user).rows[1]["current"]["text"], "130")
+
+            # Night dialog on "Aroma (prix public)" + 2 adults: shows Aroma's public price (93 €), not WuBook (88 €),
+            # and IbisCannes has "–" in Dernier prix & Variation.
+            adults_select.set_value(2)
+            await user.should_see("Aroma (prix public), 2 adultes", retries=20)
             user.find(ui.table).trigger("rowClick", [{}, {"night": iso(1)}, 0])
             await user.should_see(full_day(TODAY + pd.Timedelta(days=1)).capitalize(), retries=20)
+            dialog_table, = [table for table in user.find(ui.table).elements if table.row_key == "hotel"]
+            dialog_rows = {row["hotel"]: row for row in dialog_table.rows}
+            self.assertEqual(dialog_rows["Aroma"]["last"], f"93{NBSP}€")
+            self.assertEqual((dialog_rows["IbisCannes"]["last"], dialog_rows["IbisCannes"]["change"]), ("–", "–"))
+            self.assertIn(f"60{NBSP}€", dialog_rows["IbisCannes"]["first"])
+            await user.should_not_see("Aucune offre au dernier relevé")
+
             user.find(marker="export-all").click()
             exported = await user.download.next()
             self.assertIn(f"LaPoste;{iso(1)};75,00;{iso(-1)};xotelo", exported.text)
@@ -189,8 +282,56 @@ class PagesTests(unittest.IsolatedAsyncioTestCase):
             copy = data_dir() / "copie.db"
             copy.write_bytes((await user.download.next()).content)
             with sqlite3.connect(copy) as db:
-                self.assertEqual(db.execute("SELECT COUNT(*) FROM prix_concurrents").fetchone(), (7,))
+                self.assertEqual(db.execute("SELECT COUNT(*) FROM prixhotel").fetchone(), (12,))
             db.close()
+
+    async def test_history_only_no_offer_and_past_period(self):
+        # Casabella only has no-offer readings on the coming period -> table shown with "–", not empty message.
+        with patch.object(history, "_now", return_value=f"{TODAY:%Y-%m-%d} 08:00:00"):
+            history.save_competitor_price(iso(1), "Casabella", None, "xotelo")
+        # Past month: LaPoste had 66 € then a no-offer reading -> "Dernier prix" keeps 66, no-offer day shows "–".
+        past_night = (TODAY.replace(day=1) - pd.Timedelta(days=5)).normalize()
+        d1 = past_night - pd.Timedelta(days=2)
+        d2 = past_night - pd.Timedelta(days=1)
+        with patch.object(history, "_now", return_value=f"{d1:%Y-%m-%d} 08:00:00"):
+            history.save_competitor_price(past_night, "LaPoste", 66, "xotelo")
+        with patch.object(history, "_now", return_value=f"{d2:%Y-%m-%d} 08:00:00"):
+            history.save_competitor_price(past_night, "LaPoste", None, "xotelo")
+
+        async with self.user() as user:
+            await user.open("/historique")
+            await user.should_see("LaPoste, 2 adultes", retries=20)
+
+            hotel_select, = user.find(marker="hotel").elements
+            hotel_select.set_value("Casabella")
+            await user.should_see("Casabella, 2 adultes", retries=20)
+            await user.should_not_see("Aucun prix relevé pour cet hôtel sur cette période.")
+            row = self.table(user).rows[1]
+            self.assertEqual(row["current"], {"text": "–", "way": "", "tip": f"Aucune offre le {TODAY:%d/%m/%Y}"})
+            self.assertEqual(row[self.table(user).columns[-1]["name"]], {"text": "–", "way": "", "tip": "Aucune offre"})
+
+            hotel_select.set_value("LaPoste")
+            await user.should_see("LaPoste, 2 adultes", retries=20)
+            past_month, = [
+                label for label, (first, last) in data.periods(past_night, TODAY + pd.Timedelta(days=1)).items()
+                if first <= past_night <= last and not label.endswith("nuits")
+            ]
+            period_select, = user.find(marker="period").elements
+            period_select.set_value(past_month)
+            await user.should_see(ui.table, retries=20)
+            self.assertEqual(self.table(user).columns[1]["label"], "Dernier prix")
+            past_row = next(r for r in self.table(user).rows if r["night"] == f"{past_night:%Y-%m-%d}")
+            self.assertEqual(past_row["current"]["text"], "66")
+            self.assertEqual(past_row[self.table(user).columns[-1]["name"]], {"text": "–", "way": "", "tip": "Aucune offre"})
+
+    async def test_history_works_with_my_prices_only(self):
+        history.save_my_prices(pd.DataFrame({"Aroma": [88], "Libre": [15], "Dispo": [32]}, index=[TODAY + pd.Timedelta(days=1)]))
+        async with self.user() as user:
+            await user.open("/historique")
+            await user.should_see("Aroma (prix envoyé à WuBook), 2 adultes", retries=20)
+            self.assertEqual(self.table(user).rows[1]["current"]["text"], "88")
+            adults_select, = user.find(marker="adults").elements
+            self.assertFalse(adults_select.enabled)
 
     async def test_history_from_an_old_copy_of_the_sheet(self):
         tomorrow = TODAY + pd.Timedelta(days=1)
@@ -254,7 +395,7 @@ class PagesTests(unittest.IsolatedAsyncioTestCase):
             with patch.object(history, "_now", return_value=old):
                 history.save_competitor_price(iso(0), "EspritDAzur", 61, "xotelo")
 
-            with patch.object(history, "prices_by_adults", wraps=history.prices_by_adults) as read_adults:
+            with patch.object(history, "latest_prices", wraps=history.latest_prices) as read_adults:
                 await user.open("/adultes/2")
                 await user.should_see("2 nuits relevées sur 90", retries=20)
                 table = self.table(user)

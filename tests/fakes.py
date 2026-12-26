@@ -34,10 +34,13 @@ def change_settings(**changes):
 
 
 def use_hotels(**trip_keys):
-    """Make a new database hold only these competitors, given as column=TripAdvisor id."""
+    """Make a new database hold my hotel and these competitors, given as column=TripAdvisor id."""
     return patch.object(database, "first_hotels", lambda: [
-        Hotel(id=short.lower(), name=short, short=short, id_tripadvisor=trip_key, concurrent=True)
-        for short, trip_key in trip_keys.items()
+        Hotel(id="panorama", name="Hotel Panorama", short="Aroma", id_tripadvisor="g187224-d219923", mon_hotel=True),
+        *[
+            Hotel(id=short.lower(), name=short, short=short, id_tripadvisor=trip_key, concurrent=True)
+            for short, trip_key in trip_keys.items()
+        ],
     ])
 
 

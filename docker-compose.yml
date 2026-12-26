@@ -37,6 +37,7 @@ services:
       # Repris de .env. L'interface n'a pas besoin des identifiants WuBook, elle ne les reçoit pas.
       GOOGLE_SHEET_PRIVATE_KEY:
       UI_PASSWORD:
+      API_TOKEN:
       MIN_PRICE:
       MAX_PRICE:
     volumes:

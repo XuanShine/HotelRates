@@ -68,12 +68,16 @@ def _plausible_price(price) -> int:
     return value if value > 0 else 0
 
 
-def _xotelo_price(tr_key, night) -> int:
+def _xotelo_price(tr_key, night) -> int | None:
+    """Prix entier sur Xotelo, None si Xotelo a répondu sans offre, 0 en cas d'échec ou de prix écarté."""
     try:
-        return _plausible_price(xotelo.cost(tr_key, night))
+        price = xotelo.lowest_price(tr_key, night)
     except Exception as e:
-        logger.warning(f"xotelo.cost a échoué: {e}")
+        logger.warning(f"xotelo.lowest_price a échoué: {e}")
         return 0
+    if price is None:
+        return None
+    return _plausible_price(price)
 
 
 def _agoda_price(hotel, night) -> int:
@@ -101,8 +105,10 @@ def _trip_price(hotel, night) -> int:
 
 
 def fetch_price(hotel, tr_key, night):
-    """(prix, source) : site direct, puis Xotelo, puis Agoda, puis Trip.com. (0, None) sans prix.
+    """(prix, source) : site direct, puis Xotelo, puis Agoda, puis Trip.com.
 
+    Renvoie (None, "xotelo") si Xotelo a répondu sans offre et qu'aucune autre source n'a trouvé de prix,
+    ou (0, None) en cas d'échec ou de prix écarté partout.
     Agoda et Trip.com cherchent l'hôtel par son nom et sa ville ; sans ville dans la base, ils sont sautés.
     """
     record = find_hotel(hotel)
@@ -113,13 +119,14 @@ def fetch_price(hotel, tr_key, night):
             return price, "direct"
         logger.info(f"{hotel}: {record.direct} sans prix, fallback xotelo")
 
-    price = _xotelo_price(tr_key, night)
-    if price > 0:
-        logger.debug(f"{hotel} via xotelo: {price}")
-        return price, "xotelo"
+    xotelo_price = _xotelo_price(tr_key, night)
+    if xotelo_price:
+        logger.debug(f"{hotel} via xotelo: {xotelo_price}")
+        return xotelo_price, "xotelo"
+    no_offer = (None, "xotelo") if xotelo_price is None else (0, None)
     if record is None or not record.ville:
         logger.info(f"{hotel}: xotelo sans prix, et pas de ville pour chercher sur Agoda et Trip.com")
-        return 0, None
+        return no_offer
     logger.info(f"{hotel}: xotelo sans prix, fallback scrape_agoda")
 
     price = _agoda_price(record, night)
@@ -132,7 +139,7 @@ def fetch_price(hotel, tr_key, night):
     if price > 0:
         logger.debug(f"{hotel} via scrape_trip: {price}")
         return price, "trip"
-    return 0, None
+    return no_offer
 
 
 def load_df_and_concurrents(key:str) -> tuple[object, dict]:
@@ -166,14 +173,14 @@ def load_df_and_concurrents(key:str) -> tuple[object, dict]:
 def find_price(trip_key, dt_date=None, hotels=None):
     """Prix d'une nuit (aujourd'hui par défaut) chez les concurrents (tous par défaut).
 
-    Chaque prix trouvé va aussitôt dans l'historique.
+    Chaque relevé (y compris une absence d'offre) va aussitôt dans l'historique.
     """
     night = pd.Timestamp(dt_date or date.today())
     prices = {}
     for hotel in hotels or trip_key:
         logger.debug(f"update {night} {hotel}")
         price, source = fetch_price(hotel, trip_key[hotel], night)
-        if price:
+        if source is not None:
             history.save_competitor_price(night, hotel, price, source)
         prices[hotel] = price or np.nan
     return pd.DataFrame(prices, index=[night], dtype=float)

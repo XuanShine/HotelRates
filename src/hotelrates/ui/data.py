@@ -1,8 +1,9 @@
 """Ce que l'interface affiche et enregistre, sans rien qui dépende de NiceGUI.
 
-Les prix et les règles viennent du Google Sheet, les relevés passés de history, l'état de
-l'automate de journal. Dans le Sheet, l'interface n'écrit que les colonnes maj et Evenement, et la
-case update_go. Les hôtels et les réglages, dans la base, sont dans settings.
+Les prix affichés viennent d'abord de `PrixHotel` (avec le Google Sheet en complément), les règles,
+événements, chambres et le calcul de l'aperçu viennent du Google Sheet, l'état de l'automate de journal.
+Dans le Sheet, l'interface n'écrit que les colonnes maj et Evenement, et la case update_go.
+Les hôtels et les réglages, dans la base, sont dans settings.
 """
 import json
 import re
@@ -16,8 +17,9 @@ from loguru import logger
 
 from .. import history, journal, price
 from ..adapters import sheets
-from ..database import followed, read_settings
+from ..database import followed, my_hotel, read_settings
 from ..limits import outliers, price_bounds
+from ..models import WUBOOK
 from .formats import FULL_MONTHS, NBSP, ago, cents, euros, number
 
 CACHE_SECONDS = 60  # une lecture du Sheet coûte 3 des 60 requêtes par minute permises par Google
@@ -36,12 +38,18 @@ def read_sheet(sheet_key, fresh=False):
         read_at, sheet = _sheets.get(sheet_key, (0, None))
         if sheet is None or fresh or time.monotonic() - read_at > CACHE_SECONDS:
             try:
-                sheet = Sheet(sheets.load_df(sheet_key))
+                df = sheets.load_df(sheet_key)
             except Exception as e:
                 if sheet is None or fresh:
                     raise
                 logger.warning(f"Sheet illisible, lecture de {sheet.read_at:%H:%M} gardée: {e}")
             else:
+                try:
+                    latest = history.latest_prices(pd.Timestamp.now().normalize(), adults=2)
+                except Exception as e:
+                    logger.warning(f"Historique illisible, prix du Sheet affichés : {e}")
+                    latest = None
+                sheet = Sheet(df, latest)
                 _sheets[sheet_key] = (time.monotonic(), sheet)
         return sheet
 
@@ -122,16 +130,33 @@ def rule_cell(kind, value=None):
 # --- Nuits ---
 
 class Sheet:
-    """Feuille1 lue à un instant, et ce que l'interface en déduit."""
+    """Feuille1 lue à un instant, complétée par les derniers relevés de `PrixHotel`."""
 
-    def __init__(self, df):
+    def __init__(self, df, latest=None):
         self.read_at = datetime.now()
         self.today = pd.Timestamp.now().normalize()
         self.df = df
+        self.latest = latest
         self.lowest, self.highest = price_bounds()
         self.market = price.prix_concurrents(df)  # ce que voit le calcul des prix
         hotels = followed()
-        self.competitors = df[[column for column in df if column in hotels]].apply(pd.to_numeric, errors="coerce")
+        sheet_competitors = df[[column for column in df if column in hotels]].apply(pd.to_numeric, errors="coerce")
+        self.competitors = sheet_competitors
+        if latest is not None and not latest.empty:
+            public = latest[latest["source"] != WUBOOK].drop_duplicates(["nuit", "hotel"], keep="last")
+            if not public.empty:
+                # Un relevé sans offre (prix NaN) l'emporte aussi sur l'ancien prix du Sheet.
+                known = (
+                    public.pivot(index="nuit", columns="hotel", values="releve_le")
+                    .notna()
+                    .reindex(index=sheet_competitors.index, columns=sheet_competitors.columns, fill_value=False)
+                )
+                db_prices = (
+                    public.pivot(index="nuit", columns="hotel", values="prix")
+                    .reindex(index=sheet_competitors.index, columns=sheet_competitors.columns)
+                    .astype(float)
+                )
+                self.competitors = db_prices.where(known, sheet_competitors)
         self.used = [hotel for hotel in self.competitors if hotel in self.market]
         self.ignored = outliers(self.competitors[self.used])
         self.nights = self._nights()
@@ -139,11 +164,25 @@ class Sheet:
     def _nights(self):
         df = self.df[self.df.index >= self.today]
         prices = self.competitors[self.used].mask(self.ignored).loc[df.index]
-        numbers = df.reindex(columns=["Aroma", "Libre", "Dispo"]).apply(pd.to_numeric, errors="coerce")
+        mine = my_hotel().short
+        numbers = df.reindex(columns=[mine, "Libre", "Dispo"]).apply(pd.to_numeric, errors="coerce")
+        sheet_price = numbers[mine]
+        my_price = sheet_price.clip(self.lowest, self.highest)  # ce que reçoit WuBook à défaut de relevé wubook
+        if self.latest is not None and not self.latest.empty:
+            read_at = pd.to_datetime(self.latest["releve_le"])
+            # Un prix wubook relevé à 00:00:00 vient d'une copie du Sheet (save_copy), pas d'un envoi.
+            sent = self.latest[
+                (self.latest["hotel"] == mine)
+                & (self.latest["source"] == WUBOOK)
+                & (read_at != read_at.dt.normalize())
+            ]
+            if not sent.empty:
+                sent_prices = sent.set_index("nuit")["prix"].reindex(df.index).astype(float)
+                my_price = sent_prices.fillna(my_price)
         texts = df.reindex(columns=["Evenement", "maj"])
         nights = pd.DataFrame({
-            "sheet_price": numbers["Aroma"],
-            "price": numbers["Aroma"].clip(self.lowest, self.highest),  # ce que reçoit WuBook
+            "sheet_price": sheet_price,
+            "price": my_price,
             "free": numbers["Libre"],
             "rooms": numbers["Dispo"],
             "median": prices.median(axis=1),
@@ -178,7 +217,8 @@ class Sheet:
         lines = []
         for hotel, value in self.competitors.loc[night].items():
             # Le Sheet a pu être modifié à la main depuis le dernier relevé.
-            known = hotel in last.index and last.loc[hotel, "prix"] == value
+            no_offer = hotel in last.index and pd.isna(last.loc[hotel, "prix"]) and pd.isna(value)
+            known = no_offer or (hotel in last.index and last.loc[hotel, "prix"] == value)
             lines.append({
                 "hotel": hotel,
                 "price": None if pd.isna(value) else value,
@@ -307,36 +347,49 @@ def periods(first, last):
     return choices
 
 
+def _with_days(readings):
+    """Ajoute `jour` (date du relevé) et `jour_j` (jours avant la nuit, 0 au plus)."""
+    days = pd.to_datetime(readings["releve_le"]).dt.normalize()
+    before_night = (days - pd.to_datetime(readings["nuit"])).dt.days
+    # Repris du Sheet après la nuit, un prix reste le dernier connu pour elle.
+    return readings.assign(jour=days, jour_j=before_night.clip(upper=0))
+
+
 def _daily(readings, index, columns):
     """Dernier prix de chaque jour de relevé, en tableau. `jour_j` : -3 pour trois jours avant la nuit."""
-    readings = readings.dropna(subset="prix")
-    readings = readings.assign(jour=pd.to_datetime(readings["releve_le"]).dt.normalize())
-    before_night = (readings["jour"] - pd.to_datetime(readings["nuit"])).dt.days
-    # Repris du Sheet après la nuit, un prix reste le dernier connu pour elle.
-    readings = readings.assign(jour_j=before_night.clip(upper=0))
+    readings = _with_days(readings.dropna(subset="prix"))
     return readings.pivot_table(index=index, columns=columns, values="prix", aggfunc="last")
 
 
 def evolution(readings, before_night=False):
-    """Prix d'un hôtel, et variation de chacun depuis le relevé précédent.
+    """Prix d'un hôtel, variation depuis le prix précédent, et masque des jours sans offre.
 
-    Deux tableaux : une ligne par nuit, une colonne par jour de relevé, vides sans relevé ce jour-là.
-    Avec `before_night`, les jours se comptent par rapport à chaque nuit, de -90 à 0.
+    Trois tableaux de mêmes lignes et colonnes : une ligne par nuit, une colonne par jour de relevé,
+    vides sans relevé ce jour-là. Avec `before_night`, les jours se comptent par rapport à chaque nuit, de -90 à 0.
     """
-    prices = _daily(readings, "nuit", "jour_j" if before_night else "jour")
+    if readings.empty:
+        empty = pd.DataFrame()
+        return empty, empty, empty
+    column = "jour_j" if before_night else "jour"
+    last = _with_days(readings).drop_duplicates(["nuit", column], keep="last")
+    prices = last.pivot(index="nuit", columns=column, values="prix").astype(float)
+    seen = last.pivot(index="nuit", columns=column, values="releve_le").notna()
+    no_offer = seen & prices.isna()
     changes = prices - prices.ffill(axis=1).shift(axis=1)
     if before_night:
         near = prices.columns[prices.columns >= -FURTHEST]
-        prices, changes = prices[near], changes[near]
-    return prices, changes
+        prices, changes, no_offer = prices[near], changes[near], no_offer[near]
+    return prices, changes, no_offer
 
 
-def by_day(readings, my_readings):
+def by_day(readings, my_readings=None):
     """Prix connus pour une nuit à la fin de chaque jour : une colonne par hôtel, sans les prix aberrants."""
-    frames = [frame for frame in (readings, my_readings) if len(frame)]
+    frames = [frame for frame in (readings, my_readings) if frame is not None and len(frame)]
     if not frames:
         return pd.DataFrame()
     prices = _daily(pd.concat(frames), "jour", "hotel")
+    if prices.empty:
+        return prices
     prices = prices.reindex(pd.date_range(prices.index[0], prices.index[-1])).ffill()
     return prices.mask(outliers(prices))
 
@@ -348,11 +401,11 @@ def last_prices(readings):
 
 
 def reading_days(readings):
-    """Nombre de jours où au moins un prix a été relevé."""
+    """Nombre de jours où au moins un relevé a été enregistré."""
     return pd.to_datetime(readings["releve_le"]).dt.normalize().nunique()
 
 
-def last_events(my_readings):
-    """{nuit: événement}, d'après la dernière ligne enregistrée pour chaque nuit."""
-    last = my_readings.drop_duplicates("nuit", keep="last").dropna(subset="evenement")
+def last_events(my_nights):
+    """{nuit: événement}, d'après la dernière ligne d'EtatNuit enregistrée pour chaque nuit."""
+    last = my_nights.drop_duplicates("nuit", keep="last").dropna(subset="evenement")
     return dict(zip(last["nuit"], last["evenement"]))

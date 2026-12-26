@@ -6,6 +6,7 @@ les modifier ensuite ne change rien à une base déjà remplie.
 import os
 import sqlite3
 from contextlib import closing, contextmanager
+from datetime import datetime
 
 from dotenv import load_dotenv
 from loguru import logger
@@ -13,12 +14,13 @@ from sqlalchemy import URL, event, inspect, text
 from sqlalchemy.exc import DBAPIError
 from sqlmodel import Session, SQLModel, create_engine, select
 
-from .models import SCHEMA, Hotel, Settings
+from .models import Hotel, Settings, WUBOOK
 from .paths import db_path
 
 load_dotenv()
 
 _last_read = {}  # {(base, table): dernières lignes lues}
+_OLD_TABLES = ("prix_concurrents", "prix_par_adultes", "mes_prix")
 
 
 def first_settings():
@@ -55,6 +57,10 @@ def first_hotels():
     ]
 
 
+def _read_url():
+    return URL.create("sqlite", database=db_path().absolute().as_uri(), query={"mode": "ro", "uri": "true"})
+
+
 def _open_to_write():
     """La base, ouverte en écriture. Chaque transaction la réserve dès son début : l'automate et l'interface,
     qui démarrent ensemble, passent l'un après l'autre.
@@ -81,17 +87,62 @@ def _upgrade(connection):
         connection.execute(text("ALTER TABLE reglages ADD COLUMN minutes_adultes INTEGER NOT NULL DEFAULT 30"))
 
 
+def _merge_old_tables(connection):
+    """Fusionne les anciennes tables de prix dans prixhotel et etatnuit, après une copie de sauvegarde."""
+    existing = set(inspect(connection).get_table_names())
+    present = [table for table in _OLD_TABLES if table in existing]
+    if not present:
+        return
+
+    copy_path = db_path().with_name(f"hotelrates-avant-fusion-{datetime.now():%Y-%m-%d-%H%M%S}.db")
+    existed = copy_path.exists()
+    try:
+        with (
+            closing(sqlite3.connect(f"{db_path().absolute().as_uri()}?mode=ro", uri=True, timeout=30)) as source,
+            closing(sqlite3.connect(copy_path)) as destination,
+        ):
+            source.backup(destination)
+    except Exception:
+        if not existed and copy_path.is_file():
+            copy_path.unlink(missing_ok=True)
+        raise
+
+    copied = 0
+    if "prix_concurrents" in existing:
+        copied += connection.execute(text(
+            "INSERT OR REPLACE INTO prixhotel (releve_le, nuit, hotel, prix, source, adulte) "
+            "SELECT releve_le, nuit, hotel, prix, source, 2 FROM prix_concurrents ORDER BY rowid"
+        )).rowcount
+    if "prix_par_adultes" in existing:
+        copied += connection.execute(text(
+            "INSERT OR REPLACE INTO prixhotel (releve_le, nuit, hotel, prix, source, adulte) "
+            "SELECT releve_le, nuit, hotel, prix, source, adultes FROM prix_par_adultes ORDER BY rowid"
+        )).rowcount
+    if "mes_prix" in existing:
+        copied += connection.execute(text(
+            "INSERT OR REPLACE INTO prixhotel (releve_le, nuit, hotel, prix, source, adulte) "
+            "SELECT releve_le, nuit, hotel, prix, :source, 2 FROM mes_prix "
+            "WHERE prix IS NOT NULL ORDER BY rowid"
+        ), {"source": WUBOOK}).rowcount
+        connection.execute(text(
+            "INSERT OR REPLACE INTO etatnuit (releve_le, nuit, hotel, libre, dispo, maj, evenement) "
+            "SELECT releve_le, nuit, hotel, libre, dispo, maj, evenement FROM mes_prix ORDER BY rowid"
+        ))
+    for table in present:
+        connection.execute(text(f"DROP TABLE {table}"))
+    logger.info(f"Anciennes tables fusionnées : {copied} prix repris (copie : {copy_path.name})")
+
+
 @contextmanager
 def open_session():
     """Session SQLModel pour modifier la base, enregistrée à la sortie du `with` s'il n'y a pas d'erreur."""
     db_path().parent.mkdir(parents=True, exist_ok=True)
-    with closing(sqlite3.connect(db_path(), timeout=30)) as db:
-        db.executescript(SCHEMA)
     engine = _open_to_write()
     try:
         with engine.begin() as connection:
             SQLModel.metadata.create_all(connection)
             _upgrade(connection)
+            _merge_old_tables(connection)
         with Session(engine) as session:
             if session.exec(select(Hotel)).first() is None:
                 session.add_all(first_hotels())
@@ -100,6 +151,21 @@ def open_session():
             session.commit()
             yield session
             session.commit()
+    finally:
+        engine.dispose()
+
+
+@contextmanager
+def open_to_read():
+    """Connexion SQLAlchemy en lecture seule, ou base en mémoire vide tant que la base n'existe pas."""
+    if db_path().exists() and db_path().stat().st_size:
+        engine = create_engine(_read_url(), connect_args={"timeout": 30})
+    else:
+        engine = create_engine("sqlite://")
+        SQLModel.metadata.create_all(engine)
+    try:
+        with engine.connect() as connection:
+            yield connection
     finally:
         engine.dispose()
 
@@ -119,8 +185,7 @@ def _read(model, first_rows):
     """
     rows = []
     if db_path().exists():
-        address = URL.create("sqlite", database=db_path().absolute().as_uri(), query={"mode": "ro", "uri": "true"})
-        engine = create_engine(address, connect_args={"timeout": 30})
+        engine = create_engine(_read_url(), connect_args={"timeout": 30})
         try:
             if inspect(engine).has_table(model.__tablename__):
                 with Session(engine) as session:
@@ -140,6 +205,11 @@ def read_settings():
 def read_hotels():
     """Le mien, mes concurrents, et ceux que je suis seulement."""
     return _read(Hotel, first_hotels)
+
+
+def my_hotel():
+    """Mon hôtel."""
+    return next(hotel for hotel in read_hotels() if hotel.mon_hotel)
 
 
 def competitors():

@@ -3,7 +3,7 @@ import pandas as pd
 from nicegui import run, ui
 
 from .. import history
-from ..database import read_settings
+from ..database import my_hotel, read_settings
 from . import charts, data, theme
 from .formats import MISSING, NBSP, euros, full_day, number, percent, plural, short_day
 from .history_page import evolution_chart
@@ -196,7 +196,7 @@ class NightDialog:
         if sheet is None or night not in sheet.nights.index:
             return
         readings = await run.io_bound(history.competitor_prices, night, night)
-        mine = await run.io_bound(history.my_prices, self.view.name, night, night)
+        mine = await run.io_bound(history.my_prices, night, night)
         self.body.clear()
         row = sheet.nights.loc[night]
         days = (night - sheet.today).days
@@ -210,7 +210,7 @@ class NightDialog:
                 RuleEditor(self, sheet, night)
             with ui.column().classes("w-full gap-1"):
                 ui.label("Évolution des prix pour cette nuit").classes("font-semibold")
-                evolution_chart(data.by_day(readings, mine), self.view.name)
+                evolution_chart(data.by_day(readings, mine), my_hotel().short)
         self.dialog.open()
 
     def _competitors(self, sheet, night, readings):
@@ -243,7 +243,7 @@ def _reading(line):
     """Origine et date d'un prix concurrent."""
     if line.get("mine"):
         return ""
-    if line["price"] is None:
+    if line["price"] is None and line["read_at"] is None:
         return "pas de prix relevé"
     parts = []
     if line["read_at"] is not None:

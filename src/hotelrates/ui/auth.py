@@ -1,19 +1,40 @@
-"""Accès par mot de passe : UI_PASSWORD, dans le fichier .env."""
+"""Accès par mot de passe (UI_PASSWORD) et jeton d'API (API_TOKEN), dans le fichier .env."""
 import asyncio
 import hmac
 import os
 
-from fastapi.responses import RedirectResponse
+from fastapi.responses import JSONResponse, RedirectResponse
 from nicegui import app, ui
 from starlette.middleware.base import BaseHTTPMiddleware
 
 _one_at_a_time = asyncio.Lock()
 
 
+def _is_api(path):
+    return path == "/api" or path.startswith("/api/")
+
+
+def _valid_token(request):
+    expected = os.getenv("API_TOKEN", "")
+    header = request.headers.get("authorization", "")
+    scheme, _, token = header.partition(" ")
+    return bool(expected) and scheme.lower() == "bearer" and hmac.compare_digest(token.encode(), expected.encode())
+
+
 class PasswordMiddleware(BaseHTTPMiddleware):
     async def dispatch(self, request, call_next):
         path = request.url.path
-        if path == "/login" or path.startswith("/_nicegui") or app.storage.user.get("authenticated"):
+        if path == "/login" or path.startswith("/_nicegui"):
+            return await call_next(request)
+        if _is_api(path):
+            if _valid_token(request) or app.storage.user.get("authenticated"):
+                return await call_next(request)
+            return JSONResponse(
+                {"detail": "Authentification requise"},
+                status_code=401,
+                headers={"WWW-Authenticate": "Bearer"},
+            )
+        if app.storage.user.get("authenticated"):
             return await call_next(request)
         return RedirectResponse("/login")
 

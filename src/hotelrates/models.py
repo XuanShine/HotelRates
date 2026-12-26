@@ -1,45 +1,40 @@
-"""Tables de `data/hotelrates.db` : SQLModel pour les hôtels et les réglages, SQL pour les prix.
+"""Tables de `data/hotelrates.db` (SQLModel).
 
 Attention : ajouter un champ à un modèle ne l'ajoute pas à une table déjà créée, il faut aussi un ALTER TABLE
 (voir _upgrade dans database.py).
 """
-from sqlmodel import CheckConstraint, Field, SQLModel
+from sqlmodel import CheckConstraint, Field, PrimaryKeyConstraint, SQLModel
 
 ADULTS = (1, 2, 3, 4)  # nombres d'adultes relevés, une page de l'interface chacun
+WUBOOK = "wubook"  # source de mon prix envoyé à WuBook, pour 2 adultes. Les autres sources donnent des prix publics
 
-# Tables des prix, écrites sans SQLModel par history.py.
-SCHEMA = """
-BEGIN IMMEDIATE;
-CREATE TABLE IF NOT EXISTS prix_concurrents (
-    releve_le TEXT NOT NULL,  -- 2026-12-26 15:30:00
-    nuit      TEXT NOT NULL,  -- 2027-05-12
-    hotel     TEXT NOT NULL,  -- colonne du Sheet : LaPoste, IbisCannes...
-    prix      REAL NOT NULL,  -- euros
-    source    TEXT NOT NULL   -- direct, xotelo, agoda, trip, ou sheet (repris du Google Sheet)
-);
-CREATE INDEX IF NOT EXISTS prix_concurrents_par_nuit ON prix_concurrents (nuit, hotel, releve_le);
-CREATE TABLE IF NOT EXISTS mes_prix (
-    releve_le TEXT NOT NULL,
-    nuit      TEXT NOT NULL,
-    hotel     TEXT NOT NULL,  -- nom dans clients.yml
-    prix      REAL,           -- prix envoyé à WuBook, en euros
-    libre     INTEGER,        -- chambres libres
-    dispo     INTEGER,        -- chambres en tout
-    maj       TEXT,           -- colonne maj du Sheet
-    evenement TEXT            -- colonne Evenement du Sheet
-);
-CREATE INDEX IF NOT EXISTS mes_prix_par_nuit ON mes_prix (nuit, hotel, releve_le);
-CREATE TABLE IF NOT EXISTS prix_par_adultes (
-    releve_le TEXT NOT NULL,
-    nuit      TEXT NOT NULL,
-    hotel     TEXT NOT NULL,     -- colonne du Sheet, la mienne comprise
-    adultes   INTEGER NOT NULL,  -- 1 à 4. Pour 2, seulement le mien : les autres sont dans prix_concurrents
-    prix      REAL,              -- euros. NULL : aucune offre trouvée à ce relevé
-    source    TEXT NOT NULL      -- xotelo
-);
-CREATE INDEX IF NOT EXISTS prix_par_adultes_par_nuit ON prix_par_adultes (nuit, adultes, hotel, releve_le);
-COMMIT;
-"""
+
+class PrixHotel(SQLModel, table=True):
+    """Un prix relevé chez un hôtel, pour une nuit et X adultes."""
+
+    # Rangée par nuit, sans rowid : 4 fois moins de place, et les pages lisent toujours par nuit.
+    __table_args__ = (PrimaryKeyConstraint("nuit", "hotel", "adulte", "releve_le"), {"sqlite_with_rowid": False})
+
+    releve_le: str = Field(primary_key=True)  # 2026-12-26 15:30:00, heure de Paris
+    nuit: str = Field(primary_key=True)  # 2027-05-12
+    hotel: str = Field(primary_key=True)  # Hotel.short
+    prix: float | None = None  # euros. Vide : aucune offre à ce relevé, hôtel complet ou fermé
+    source: str  # wubook, direct, xotelo, agoda, trip, ou sheet (repris du Google Sheet)
+    adulte: int = Field(primary_key=True)
+
+
+class EtatNuit(SQLModel, table=True):
+    """Chambres libres, règle et événement d'une de mes nuits : une ligne quand l'un d'eux change."""
+
+    __table_args__ = (PrimaryKeyConstraint("nuit", "hotel", "releve_le"), {"sqlite_with_rowid": False})
+
+    releve_le: str = Field(primary_key=True)  # 2026-12-26 15:30:00, heure de Paris
+    nuit: str = Field(primary_key=True)  # 2027-05-12
+    hotel: str = Field(primary_key=True)  # Hotel.short
+    libre: int | None = None  # chambres libres
+    dispo: int | None = None  # chambres en tout
+    maj: str | None = None  # colonne maj du Sheet
+    evenement: str | None = None  # colonne Evenement du Sheet
 
 
 class Hotel(SQLModel, table=True):

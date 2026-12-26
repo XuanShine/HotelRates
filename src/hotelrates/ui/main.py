@@ -12,6 +12,7 @@ os.environ.setdefault("NICEGUI_STORAGE_PATH", _sessions.name)  # lu à l'import 
 
 from nicegui import app, ui
 
+from .. import api
 from ..database import fill_database
 from ..models import ADULTS
 from . import adults_page, auth, automation_page, history_page, prices_page, settings_page, theme
@@ -24,6 +25,7 @@ def main():
     fill_database()
     theme.setup()
     app.add_middleware(auth.PasswordMiddleware)
+    app.mount("/api", api.api)
     ui.page("/login")(auth.page)
     ui.page("/")(prices_page.page)
     for adults in ADULTS:

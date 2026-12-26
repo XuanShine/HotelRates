@@ -8,11 +8,13 @@ from pathlib import Path
 from unittest.mock import patch
 
 import pandas as pd
+from sqlalchemy import text
+from sqlalchemy.exc import IntegrityError, OperationalError
 
 sys.path[:0] = [str(Path(__file__).resolve().parents[1] / "src"), str(Path(__file__).parent)]
 
 from fakes import FakeWorksheet, captured_logs, data_folder, night, use_hotels, use_worksheets
-from hotelrates import history, scheduler, veille_competitive
+from hotelrates import database, history, scheduler, veille_competitive
 
 TODAY = pd.Timestamp.now().normalize()
 
@@ -36,7 +38,8 @@ class HistoryTests(unittest.TestCase):
 
     def test_nothing_recorded_yet(self):
         self.assertTrue(history.competitor_prices().empty)
-        self.assertTrue(history.my_prices("Aroma").empty)
+        self.assertTrue(history.my_prices().empty)
+        self.assertTrue(history.my_nights().empty)
         self.assertEqual(
             history.summary(), {"count": 0, "since": None, "first": None, "last": None, "hotels": [], "size": 0}
         )
@@ -63,24 +66,94 @@ class HistoryTests(unittest.TestCase):
         self.assertEqual(summary["hotels"], ["IbisCannes", "LaPoste"])
 
     def test_only_changes_of_my_nights_are_kept(self):
-        self.assertEqual(history.save_my_prices("Aroma", self.my_nights()), 2)
-        self.assertEqual(history.save_my_prices("Aroma", self.my_nights()), 0)
-        self.assertEqual(history.save_my_prices("Aroma", self.my_nights(Libre=[31, 30])), 1)
-        self.assertEqual(history.save_my_prices("Aroma", self.my_nights(Libre=[31, 30], maj=["", ""])), 1)
-        self.assertEqual(history.save_my_prices("Aroma", self.my_nights()), 2)
-        self.assertEqual(history.save_my_prices("LaPoste", self.my_nights()), 2)
+        with at("2026-12-26 10:00:00"):
+            self.assertEqual(history.save_my_prices(self.my_nights()), 4)  # 2 prices + 2 night states
+        with at("2026-12-26 10:10:00"):
+            self.assertEqual(history.save_my_prices(self.my_nights()), 0)
+        with at("2026-12-26 10:20:00"):
+            self.assertEqual(history.save_my_prices(self.my_nights(Libre=[31, 30])), 1)  # 1 etatnuit
+        with at("2026-12-26 10:30:00"):
+            self.assertEqual(history.save_my_prices(self.my_nights(Libre=[31, 30], maj=["", ""])), 1)  # 1 etatnuit
+        with at("2026-12-26 10:40:00"):
+            self.assertEqual(history.save_my_prices(self.my_nights()), 2)  # 2 etatnuit
+        with at("2026-12-26 10:50:00"):
+            self.assertEqual(history.save_my_prices(self.my_nights(Aroma=[85, 90])), 1)  # 1 prixhotel
 
-        first, *_, last = history.my_prices("Aroma", first=day(1)).to_dict("records")
-        self.assertEqual((first["prix"], first["libre"], first["maj"], first["evenement"]), (90, 30, "25", "Mipim"))
+        self.assertEqual(history.my_prices(first=day(1))["prix"].tolist(), [90])
+        self.assertEqual(history.my_prices(first=day(0), last=day(0))["prix"].tolist(), [80, 85])
+        first, *_, last = history.my_nights(first=day(1)).to_dict("records")
+        self.assertEqual((first["libre"], first["dispo"], first["maj"], first["evenement"]), (30, 32, "25", "Mipim"))
         self.assertEqual(last["maj"], "25")
 
     def test_my_price_is_the_one_sent_to_wubook(self):
         nights = self.my_nights(Aroma=[3245, 12.345]).rename(index={day(1): day(-1)})
-        history.save_my_prices("Aroma", nights)
-        self.assertEqual(history.my_prices("Aroma")["prix"].tolist(), [600])  # yesterday is over
+        history.save_my_prices(nights)
+        self.assertEqual(history.my_prices()["prix"].tolist(), [600])  # yesterday is over
 
-    def test_csv_export_keeps_the_last_price_of_each_day(self):
-        for time, price in (("2026-12-26 08:00:00", 80), ("2026-12-26 19:00:00", 82.5), ("2026-12-27 08:00:00", 85)):
+    def test_my_sent_and_public_prices_are_never_mixed(self):
+        with at("2026-12-26 08:00:00"):
+            history.save_my_prices(self.my_nights())
+        with at("2026-12-26 09:00:00"):
+            history.save_prices_by_adults(day(0), [("Aroma", 2, 95), ("Aroma", 1, 75)])
+            history.save_competitor_price(day(0), "LaPoste", 72, "xotelo")
+
+        self.assertEqual(history.my_prices(day(0), day(0))["prix"].tolist(), [80])
+        self.assertEqual(history.competitor_prices(day(0), day(0))["hotel"].tolist(), ["LaPoste"])
+        pub = history.public_prices(day(0), day(0), adults=2).set_index("hotel")["prix"].to_dict()
+        self.assertEqual(pub, {"Aroma": 95, "LaPoste": 72})
+
+        both = history.latest_prices(day(0), day(0), adults=2, sent=None)
+        aroma = both[both["hotel"] == "Aroma"].set_index("source")["prix"].to_dict()
+        self.assertEqual(aroma, {"wubook": 80, "xotelo": 95})
+        self.assertEqual(history.latest_prices(day(0), day(0), adults=2, sent=True)["prix"].tolist(), [80])
+        self.assertEqual(
+            history.latest_prices(day(0), day(0), adults=2, sent=False).set_index("hotel")["prix"].to_dict(),
+            {"Aroma": 95, "LaPoste": 72},
+        )
+
+    def test_price_query_filters_sent_latest_since_and_offer(self):
+        with at("2026-12-26 08:00:00"):
+            history.save_competitor_price(day(0), "LaPoste", 80, "xotelo")
+            history.save_competitor_price(day(0), "IbisCannes", None, "xotelo")
+            history.save_my_prices(pd.DataFrame({"Aroma": [85], "Libre": [10], "Dispo": [32]}, index=[day(0)]))
+        with at("2026-12-26 12:00:00"):
+            history.save_competitor_price(day(0), "LaPoste", None, "xotelo")  # now sold out
+            history.save_competitor_price(day(0), "IbisCannes", 90, "agoda")  # now has an offer
+
+        self.assertEqual(
+            [row["hotel"] for row in history.find_prices(since="2026-12-26 10:00:00")],
+            ["IbisCannes", "LaPoste"],
+        )
+        self.assertEqual(len(history.find_prices(sent=True)), 1)
+        self.assertEqual(len(history.find_prices(sent=False)), 4)
+
+        # offer without latest
+        self.assertEqual(len(history.find_prices(offer=True)), 3)
+        self.assertEqual(len(history.find_prices(offer=False)), 2)
+
+        # offer with latest: applied AFTER picking the latest reading
+        latest_all = {row["hotel"]: row["prix"] for row in history.find_prices(latest=True, sent=False)}
+        self.assertEqual(latest_all, {"IbisCannes": 90.0, "LaPoste": None})
+        latest_with_offer = history.find_prices(latest=True, sent=False, offer=True)
+        self.assertEqual([(r["hotel"], r["prix"]) for r in latest_with_offer], [("IbisCannes", 90.0)])
+        latest_no_offer = history.find_prices(latest=True, sent=False, offer=False)
+        self.assertEqual([(r["hotel"], r["prix"]) for r in latest_no_offer], [("LaPoste", None)])
+
+    def test_add_prices_is_atomic_and_rejects_duplicates(self):
+        row = {"releve_le": "2026-12-26 10:00:00", "nuit": "2027-05-12", "hotel": "LaPoste", "prix": 80.0, "source": "manuel", "adulte": 2}
+        self.assertEqual(history.add_prices([row]), 1)
+        other = row | {"nuit": "2027-05-13", "prix": None}
+        with self.assertRaises(IntegrityError):
+            history.add_prices([other, row])
+        self.assertEqual(len(history.find_prices()), 1)
+
+    def test_csv_export_keeps_the_last_price_of_each_day_and_skips_no_offers(self):
+        for time, price in (
+            ("2026-12-26 08:00:00", 80),
+            ("2026-12-26 19:00:00", 82.5),
+            ("2026-12-27 08:00:00", 85),
+            ("2026-12-28 08:00:00", None),
+        ):
             with at(time):
                 history.save_competitor_price("2027-01-02", "LaPoste", price, "xotelo")
         self.assertEqual(
@@ -97,17 +170,16 @@ class HistoryTests(unittest.TestCase):
         copy = self.folder / "copie.db"
         copy.write_bytes(history.backup())
         with sqlite3.connect(copy) as db:
-            self.assertEqual(db.execute("SELECT hotel, prix FROM prix_concurrents").fetchall(), [("LaPoste", 80)])
+            self.assertEqual(db.execute("SELECT hotel, prix FROM prixhotel").fetchall(), [("LaPoste", 80)])
         db.close()
 
     def test_the_interface_cannot_write(self):
         history.save_competitor_price(day(3), "LaPoste", 80, "xotelo")
-        db = history._connect_to_read()
-        self.addCleanup(db.close)
-        with self.assertRaisesRegex(sqlite3.OperationalError, "readonly"):
-            db.execute("DELETE FROM prix_concurrents")
+        with database.open_to_read() as connection:
+            with self.assertRaisesRegex(OperationalError, "readonly"):
+                connection.execute(text("DELETE FROM prixhotel"))
 
-    def test_prices_by_adults_keeps_last_reading_and_merges_competitors_for_two_adults(self):
+    def test_latest_prices_by_adults_keeps_last_reading_and_merges_competitors_for_two_adults(self):
         with at("2026-12-26 08:00:00"):
             history.save_prices_by_adults(day(0), [("Aroma", 1, 70), ("LaPoste", 1, 65), ("Aroma", 2, 85), ("LaPoste", 3, 120)])
             history.save_competitor_price(day(0), "LaPoste", 75, "agoda")
@@ -115,26 +187,26 @@ class HistoryTests(unittest.TestCase):
             history.save_prices_by_adults(day(0), [("Aroma", 1, 72), ("LaPoste", 1, None)])
             history.save_competitor_price(day(0), "LaPoste", 78, "xotelo")
 
-        one = history.prices_by_adults(1, day(0), day(2)).set_index("hotel")
+        one = history.latest_prices(day(0), day(2), adults=1, sent=False).set_index("hotel")
         self.assertEqual(one.loc["Aroma", "prix"], 72)
         self.assertEqual(one.loc["Aroma", "releve_le"], pd.Timestamp("2026-12-26 12:00:00"))
         self.assertTrue(pd.isna(one.loc["LaPoste", "prix"]))
         self.assertEqual(one.loc["LaPoste", "source"], "xotelo")
 
-        two = history.prices_by_adults(2, day(0), day(2)).set_index("hotel")
+        two = history.latest_prices(day(0), day(2), adults=2, sent=False).set_index("hotel")
         self.assertEqual(set(two.index), {"Aroma", "LaPoste"})
         self.assertEqual((two.loc["Aroma", "prix"], two.loc["LaPoste", "prix"]), (85, 78))
         self.assertEqual(two.loc["LaPoste", "source"], "xotelo")
 
-        three = history.prices_by_adults(3, day(0), day(2)).set_index("hotel")
+        three = history.latest_prices(day(0), day(2), adults=3, sent=False).set_index("hotel")
         self.assertEqual(list(three.index), ["LaPoste"])
         self.assertEqual(three.loc["LaPoste", "prix"], 120)
-        self.assertTrue(history.prices_by_adults(4, day(0), day(2)).empty)
+        self.assertTrue(history.latest_prices(day(0), day(2), adults=4, sent=False).empty)
 
     def test_next_night_by_adults_picks_unseen_nearest_then_oldest(self):
         self.assertEqual(history.next_night_by_adults(3), day(0))
         with at("2026-12-26 10:00:00"):
-            history.save_prices_by_adults(day(0), [("Aroma", 1, 70)])
+            history.save_prices_by_adults(day(0), [("Aroma", 1, None)])  # no offer still counts as read
         self.assertEqual(history.next_night_by_adults(3), day(1))
         with at("2026-12-26 09:00:00"):
             history.save_prices_by_adults(day(1), [("Aroma", 1, 71)])
@@ -142,10 +214,10 @@ class HistoryTests(unittest.TestCase):
             history.save_prices_by_adults(day(2), [("Aroma", 1, 72)])
         self.assertEqual(history.next_night_by_adults(3), day(1))  # oldest reading
 
-    def test_summary_and_export_ignore_prices_by_adults(self):
+    def test_summary_counts_all_prices_and_export_stays_competitors_two_adults(self):
         history.save_prices_by_adults(day(0), [("Aroma", 1, 70), ("LaPoste", 3, 110)])
-        self.assertEqual(history.summary()["count"], 0)
-        self.assertEqual(history.summary()["hotels"], [])
+        self.assertEqual(history.summary()["count"], 2)
+        self.assertEqual(history.summary()["hotels"], ["LaPoste"])
         self.assertEqual(history.export_csv(), "concurrent;date_sejour;prix;date_releve;source\r\n")
 
 
@@ -163,14 +235,16 @@ class RecordingTests(unittest.TestCase):
         self.enterContext(use_worksheets(self.feuille1))
 
     def test_the_sheet_fills_what_the_history_lacks(self):
-        history.save_competitor_price(day(0), "LaPoste", 75, "xotelo")  # the first start could not read the Sheet
-        scheduler.start_history("key")
-        scheduler.start_history("key")
+        with at("2026-12-25 10:00:00"):
+            history.save_competitor_price(day(0), "LaPoste", 75, "xotelo")  # the first start could not read the Sheet
+            history.save_competitor_price(day(0), "IbisMouans", None, "xotelo")  # no offer already known: sheet does not override
+        with at("2026-12-26 10:00:00"):
+            scheduler.start_history("key")
+            scheduler.start_history("key")
         found = history.competitor_prices()
-        self.assertEqual(found["source"].tolist(), ["xotelo"] + ["sheet"] * 4)
-        self.assertEqual(found.groupby("hotel")["prix"].apply(list).to_dict(), {
-            "IbisCannes": [70], "IbisMouans": [80, 90], "LaPoste": [75, 60],
-        })
+        self.assertEqual(found["source"].tolist(), ["xotelo", "xotelo"] + ["sheet"] * 3)
+        by_hotel = found.groupby("hotel")["prix"].apply(lambda s: [None if pd.isna(v) else v for v in s]).to_dict()
+        self.assertEqual(by_hotel, {"IbisCannes": [70], "IbisMouans": [None, 80], "LaPoste": [75, 60]})
 
     def test_an_old_copy_of_the_sheet_is_taken_once_with_its_date(self):
         copy = FakeWorksheet("Copie", [
@@ -186,13 +260,15 @@ class RecordingTests(unittest.TestCase):
         found = history.competitor_prices()
         old = found[found["releve_le"] == "2026-05-16"]
         self.assertEqual(old[["nuit", "hotel", "prix", "source"]].values.tolist(), [
-            [day(-200), "LaPoste", 88, "sheet"], [day(0), "LaPoste", 65, "sheet"], [day(-200), "IbisCannes", 251, "sheet"],
+            [day(-200), "IbisCannes", 251, "sheet"], [day(-200), "LaPoste", 88, "sheet"], [day(0), "LaPoste", 65, "sheet"],
         ])
         self.assertEqual(history.competitor_prices(day(0), day(0), "LaPoste")["prix"].tolist(), [65, 70])
-        mine = history.my_prices("key")
+        mine = history.my_prices()
         self.assertEqual(mine["releve_le"].unique().tolist(), [pd.Timestamp("2026-05-16")])
-        self.assertEqual(mine[["prix", "libre", "dispo"]].values.tolist(), [[98.44, 4, 24], [600, 30, 32]])
-        self.assertEqual((mine["maj"][0], mine["evenement"][0]), ("20", "Festival"))
+        self.assertEqual(mine["prix"].tolist(), [98.44, 600])
+        nights = history.my_nights()
+        self.assertEqual(nights[["libre", "dispo"]].values.tolist(), [[4, 24], [30, 32]])
+        self.assertEqual((nights["maj"][0], nights["evenement"][0]), ("20", "Festival"))
 
     def test_a_missing_copy_is_told_and_the_sheet_is_still_taken(self):
         with captured_logs() as logs:
@@ -209,8 +285,8 @@ class RecordingTests(unittest.TestCase):
                 scheduler.schedule_find_price_today("key")
         found = history.competitor_prices(day(0), day(0))
         self.assertEqual(
-            found[["hotel", "prix", "source"]].values.tolist(),
-            [["LaPoste", 75, "xotelo"], ["IbisMouans", 95, "agoda"], ["Casabella", 95, "agoda"]],
+            sorted(found[["hotel", "prix", "source"]].values.tolist()),
+            [["Casabella", 95, "agoda"], ["IbisMouans", 95, "agoda"], ["LaPoste", 75, "xotelo"]],
         )
 
     def test_a_broken_history_does_not_stop_the_prices(self):

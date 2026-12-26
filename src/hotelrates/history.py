@@ -1,19 +1,21 @@
 """Historique des prix, dans une base SQLite : un seul fichier, sans serveur.
 
 Le Google Sheet ne garde que le dernier prix de chaque nuit, et une nuit passée en disparaît.
-Ici chaque relevé s'ajoute aux précédents, pour suivre les prix d'une année sur l'autre.
+Ici chaque relevé s'ajoute aux précédents dans `prixhotel` (et l'état de mes nuits dans `etatnuit`),
+pour suivre les prix d'une année sur l'autre.
 
-L'automate écrit, l'interface lit. Les heures sont celles de Paris.
+L'automate et l'API écrivent, l'interface et l'API lisent. Les heures sont celles de Paris.
 """
-import sqlite3
-from contextlib import closing
 from datetime import datetime
 
 import pandas as pd
 from loguru import logger
+from sqlalchemy import func, insert
+from sqlmodel import select
 
+from .database import my_hotel, open_session, open_to_read
 from .limits import outliers, price_bounds
-from .models import SCHEMA
+from .models import EtatNuit, PrixHotel, WUBOOK
 from .paths import db_path
 
 
@@ -29,21 +31,32 @@ def _start_of(day):
     return f"{_day(day)} 00:00:00"
 
 
-# --- Écriture, par l'automate ---
+def _moment(value):
+    return pd.Timestamp(value).strftime("%Y-%m-%d %H:%M:%S")
+
+
+# --- Écriture, par l'automate et l'API ---
 # Un disque plein ou une base abîmée est signalé dans le journal, sans arrêter les prix.
 never_blocks = logger.catch(message="Historique non enregistré")
 
 
-def _save(**tables):
-    """_save(mes_prix=lignes) : tout est enregistré, ou rien. Renvoie le nombre de lignes."""
-    tables = {table: rows for table, rows in tables.items() if rows}
-    if tables:
-        db_path().parent.mkdir(parents=True, exist_ok=True)
-        with closing(sqlite3.connect(db_path(), timeout=30)) as db, db:
-            db.executescript(SCHEMA)
-            for table, rows in tables.items():
-                db.executemany(f"INSERT INTO {table} VALUES ({', '.join('?' * len(rows[0]))})", rows)
-    return sum(len(rows) for rows in tables.values())
+def _save(prices=(), nights=()):
+    """Enregistre des lignes de PrixHotel et d'EtatNuit : tout est enregistré, ou rien. Renvoie le nombre de lignes."""
+    tables = [(model, list(rows)) for model, rows in ((PrixHotel, prices), (EtatNuit, nights)) if rows]
+    if not tables:
+        return 0
+    with open_session() as session:
+        connection = session.connection()
+        for model, rows in tables:
+            connection.execute(insert(model).prefix_with("OR REPLACE"), rows)
+    return sum(len(rows) for _, rows in tables)
+
+
+def _price_row(read_at, night, hotel, price, source, adults=2):
+    return {
+        "releve_le": read_at, "nuit": _day(night), "hotel": hotel,
+        "prix": None if price is None else float(price), "source": source, "adulte": int(adults),
+    }
 
 
 def _competitor_rows(df, hotels, read_at):
@@ -51,83 +64,137 @@ def _competitor_rows(df, hotels, read_at):
     prices = df.reindex(columns=list(hotels)).apply(pd.to_numeric, errors="coerce")
     prices = prices.mask(outliers(prices))
     return [
-        (read_at, _day(night), hotel, float(price), "sheet")
+        _price_row(read_at, night, hotel, price, "sheet")
         for hotel in prices
         for night, price in prices[hotel].dropna().items()
     ]
 
 
 def _my_rows(hotel, df, read_at):
-    """Mon prix, les chambres, la règle et l'événement de chaque nuit d'un onglet du Sheet."""
-    numbers = df[["Aroma", "Libre", "Dispo"]].apply(pd.to_numeric, errors="coerce")
-    numbers["Aroma"] = numbers["Aroma"].clip(*price_bounds()).round(2)
+    """Mon prix (WuBook) et l'état (chambres, règle, événement) de chaque nuit d'un onglet du Sheet."""
+    numbers = df.reindex(columns=[hotel, "Libre", "Dispo"]).apply(pd.to_numeric, errors="coerce")
+    numbers[hotel] = numbers[hotel].clip(*price_bounds()).round(2)
     texts = df.reindex(columns=["maj", "Evenement"])
-    rows = []
+    prices, nights = [], []
     for night in df.index:
-        price, free, rooms = (None if pd.isna(value) else float(value) for value in numbers.loc[night])
-        if price is not None or free is not None:
-            rows.append((read_at, _day(night), hotel, price, free, rooms, *map(cell_text, texts.loc[night])))
-    return rows
+        price, free, rooms = numbers.loc[night]
+        free = None if pd.isna(free) else int(free)
+        rooms = None if pd.isna(rooms) else int(rooms)
+        maj, event = map(cell_text, texts.loc[night])
+        if not pd.isna(price):
+            prices.append(_price_row(read_at, night, hotel, price, WUBOOK))
+        if not pd.isna(price) or any(value is not None for value in (free, rooms, maj, event)):
+            nights.append({
+                "releve_le": read_at, "nuit": _day(night), "hotel": hotel,
+                "libre": free, "dispo": rooms, "maj": maj, "evenement": event,
+            })
+    return prices, nights
 
 
 @never_blocks
 def save_competitor_price(night, hotel, price, source):
-    return _save(prix_concurrents=[(_now(), _day(night), hotel, float(price), source)])
+    """Enregistre un prix concurrent (ou None si aucune offre) pour 2 adultes."""
+    return _save(prices=[_price_row(_now(), night, hotel, price, source)])
 
 
 @never_blocks
 def save_prices_by_adults(night, readings):
     """`readings` : [(colonne du Sheet, adultes, prix)] relevés sur Xotelo. Prix None : aucune offre."""
-    read_at, day = _now(), _day(night)
-    rows = [
-        (read_at, day, hotel, int(adults), None if price is None else float(price), "xotelo")
-        for hotel, adults, price in readings
-    ]
-    return _save(prix_par_adultes=rows)
+    read_at = _now()
+    rows = [_price_row(read_at, night, hotel, price, "xotelo", adults) for hotel, adults, price in readings]
+    return _save(prices=rows)
 
 
 @never_blocks
 def save_sheet_prices(df, hotels):
     """Reprend les prix du Sheet, pour les nuits et les hôtels encore absents de l'historique.
 
+    Un couple (nuit, hôtel) qui n'a qu'un relevé sans offre est déjà connu.
     Leur date de relevé n'est pas connue : c'est celle de la reprise qui est notée.
     """
-    with closing(_connect_to_read()) as db:
-        known = set(db.execute("SELECT DISTINCT nuit, hotel FROM prix_concurrents"))
+    with open_to_read() as connection:
+        statement = (
+            select(PrixHotel.nuit, PrixHotel.hotel)
+            .where(PrixHotel.adulte == 2, PrixHotel.source != WUBOOK)
+            .distinct()
+        )
+        known = {(night, hotel) for night, hotel in connection.execute(statement)}
     rows = _competitor_rows(df, hotels, _now())
-    return _save(prix_concurrents=[row for row in rows if row[1:3] not in known])
+    return _save(prices=[row for row in rows if (row["nuit"], row["hotel"]) not in known])
 
 
 @never_blocks
-def save_copy(hotel, df, hotels, day):
+def save_copy(df, hotels, day):
     """Reprend une ancienne copie du Sheet : ce qui était connu le jour `day`."""
     read_at = _start_of(day)
-    return _save(prix_concurrents=_competitor_rows(df, hotels, read_at), mes_prix=_my_rows(hotel, df, read_at))
+    prices, nights = _my_rows(my_hotel().short, df, read_at)
+    return _save(prices=_competitor_rows(df, hotels, read_at) + prices, nights=nights)
 
 
-def has_copy(hotel, day):
+def has_copy(day):
     """Vrai si la copie de ce jour est déjà dans l'historique."""
-    with closing(_connect_to_read()) as db:
-        found = db.execute("SELECT 1 FROM mes_prix WHERE hotel = ? AND releve_le = ? LIMIT 1", (hotel, _start_of(day)))
-        return found.fetchone() is not None
+    with open_to_read() as connection:
+        statement = (
+            select(PrixHotel.nuit)
+            .where(
+                PrixHotel.hotel == my_hotel().short,
+                PrixHotel.source == WUBOOK,
+                PrixHotel.releve_le == _start_of(day),
+            )
+            .limit(1)
+        )
+        return connection.execute(statement).first() is not None
 
 
 @never_blocks
-def save_my_prices(hotel, df):
-    """Les nuits à venir dont le prix, les chambres libres, la règle ou l'événement a changé."""
+def save_my_prices(df):
+    """Les nuits à venir dont le prix envoyé à WuBook, ou les chambres libres, la règle ou l'événement, a changé."""
     today = pd.Timestamp.now().normalize()
-    with closing(_connect_to_read()) as db:
+    hotel = my_hotel().short
+    with open_to_read() as connection:
         # Avec un seul MAX, SQLite prend les autres colonnes sur la même ligne : la dernière.
-        last = {
-            night: tuple(values)
-            for night, *values, _ in db.execute(
-                "SELECT nuit, prix, libre, dispo, maj, evenement, MAX(rowid) FROM mes_prix"
-                " WHERE hotel = ? AND nuit >= ? GROUP BY nuit",
-                (hotel, _day(today)),
+        last_price = {
+            night: price
+            for night, price, _ in connection.execute(
+                select(PrixHotel.nuit, PrixHotel.prix, func.max(PrixHotel.releve_le))
+                .where(
+                    PrixHotel.hotel == hotel,
+                    PrixHotel.adulte == 2,
+                    PrixHotel.source == WUBOOK,
+                    PrixHotel.nuit >= _day(today),
+                )
+                .group_by(PrixHotel.nuit)
             )
         }
-    rows = _my_rows(hotel, df[df.index >= today], _now())
-    return _save(mes_prix=[row for row in rows if row[3:] != last.get(row[1])])
+        last_night = {
+            night: tuple(state)
+            for night, *state, _ in connection.execute(
+                select(
+                    EtatNuit.nuit, EtatNuit.libre, EtatNuit.dispo, EtatNuit.maj, EtatNuit.evenement,
+                    func.max(EtatNuit.releve_le),
+                )
+                .where(EtatNuit.hotel == hotel, EtatNuit.nuit >= _day(today))
+                .group_by(EtatNuit.nuit)
+            )
+        }
+    prices, nights = _my_rows(hotel, df[df.index >= today], _now())
+    return _save(
+        prices=[row for row in prices if row["prix"] != last_price.get(row["nuit"])],
+        nights=[
+            row for row in nights
+            if (row["libre"], row["dispo"], row["maj"], row["evenement"]) != last_night.get(row["nuit"])
+        ],
+    )
+
+
+def add_prices(rows):
+    """Ajoute des lignes de PrixHotel sans remplacement : un doublon lève IntegrityError et rien n'est enregistré."""
+    rows = list(rows)
+    if not rows:
+        return 0
+    with open_session() as session:
+        session.connection().execute(insert(PrixHotel), rows)
+    return len(rows)
 
 
 def cell_text(value):
@@ -139,74 +206,134 @@ def cell_text(value):
 
 # --- Lecture ---
 
-def _connect_to_read():
-    """La base, protégée contre l'écriture. Une base vide tant que rien n'est enregistré."""
-    if db_path().exists() and db_path().stat().st_size:
-        return sqlite3.connect(f"{db_path().absolute().as_uri()}?mode=ro", uri=True, timeout=30)
-    db = sqlite3.connect(":memory:")
-    db.executescript(SCHEMA)
-    return db
+def price_query(
+    first=None, last=None, hotel=None, adults=None, source=None, sent=None, since=None, offer=None, latest=False,
+):
+    """Requête sur PrixHotel, commune à l'API et aux pages. Les colonnes sont celles du modèle.
+
+    `sent` : True pour mes prix envoyés à WuBook, False pour les prix publics, None pour les deux.
+    `offer` : True pour les relevés avec un prix, False pour ceux sans offre, None pour les deux.
+    `latest` : seulement le dernier relevé de chaque nuit, hôtel et nombre d'adultes ; mon prix envoyé et mon prix public à part.
+    """
+    if latest:
+        # Avec un seul MAX, SQLite prend les autres colonnes sur la même ligne.
+        statement = select(
+            func.max(PrixHotel.releve_le).label("releve_le"),
+            PrixHotel.nuit, PrixHotel.hotel, PrixHotel.prix, PrixHotel.source, PrixHotel.adulte,
+        ).group_by(PrixHotel.nuit, PrixHotel.hotel, PrixHotel.adulte, PrixHotel.source == WUBOOK)
+    else:
+        statement = select(PrixHotel)
+
+    if first is not None:
+        statement = statement.where(PrixHotel.nuit >= _day(first))
+    if last is not None:
+        statement = statement.where(PrixHotel.nuit <= _day(last))
+    if hotel is not None:
+        statement = statement.where(PrixHotel.hotel == hotel)
+    if adults is not None:
+        statement = statement.where(PrixHotel.adulte == int(adults))
+    if source is not None:
+        statement = statement.where(PrixHotel.source == source)
+    if sent is True:
+        statement = statement.where(PrixHotel.source == WUBOOK)
+    elif sent is False:
+        statement = statement.where(PrixHotel.source != WUBOOK)
+    if since is not None:
+        statement = statement.where(PrixHotel.releve_le >= _moment(since))
+
+    if latest:
+        if offer is not None:
+            # Filtre appliqué après le choix du dernier relevé, pour ne pas reprendre un vieux prix avant un « complet ».
+            sub = statement.subquery()
+            filtered = select(sub).where(sub.c.prix.is_not(None) if offer else sub.c.prix.is_(None))
+            return filtered.order_by(sub.c.nuit, sub.c.hotel, sub.c.adulte)
+        return statement.order_by(PrixHotel.nuit, PrixHotel.hotel, PrixHotel.adulte)
+
+    if offer is True:
+        statement = statement.where(PrixHotel.prix.is_not(None))
+    elif offer is False:
+        statement = statement.where(PrixHotel.prix.is_(None))
+    return statement.order_by(PrixHotel.releve_le, PrixHotel.nuit, PrixHotel.hotel, PrixHotel.adulte)
 
 
-def _read(table, first, last, hotel):
-    conditions = {"nuit >= ?": first and _day(first), "nuit <= ?": last and _day(last), "hotel = ?": hotel}
-    conditions = {sql: value for sql, value in conditions.items() if value}
-    where = f" WHERE {' AND '.join(conditions)}" if conditions else ""
-    with closing(_connect_to_read()) as db:
+def find_prices(limit=None, offset=None, **filters):
+    """Liste de dictionnaires sur PrixHotel, pour l'API."""
+    statement = price_query(**filters)
+    if limit is not None:
+        statement = statement.limit(limit)
+    if offset:
+        statement = statement.offset(offset)
+    with open_to_read() as connection:
+        return [dict(row) for row in connection.execute(statement).mappings().all()]
+
+
+def _frame(statement):
+    with open_to_read() as connection:
         return pd.read_sql_query(
-            f"SELECT * FROM {table}{where} ORDER BY releve_le, rowid",
-            db,
-            params=list(conditions.values()),
+            statement,
+            connection,
             parse_dates={"releve_le": "%Y-%m-%d %H:%M:%S", "nuit": "%Y-%m-%d"},
         )
 
 
-def competitor_prices(first=None, last=None, hotel=None):
-    """Relevés du plus ancien au plus récent, pour les nuits de `first` à `last` comprises."""
-    return _read("prix_concurrents", first, last, hotel)
+def competitor_prices(first=None, last=None, hotel=None, adults=2, offer=None):
+    """Prix publics des autres hôtels (le mien exclu), du plus ancien au plus récent."""
+    statement = price_query(first=first, last=last, hotel=hotel, adults=adults, sent=False, offer=offer)
+    return _frame(statement.where(PrixHotel.hotel != my_hotel().short))
 
 
-def my_prices(hotel, first=None, last=None):
-    """Comme competitor_prices, pour l'hôtel `hotel` de clients.yml."""
-    return _read("mes_prix", first, last, hotel)
+def public_prices(first=None, last=None, hotel=None, adults=2, offer=None):
+    """Prix publics (le mien compris), du plus ancien au plus récent."""
+    return _frame(price_query(first=first, last=last, hotel=hotel, adults=adults, sent=False, offer=offer))
+
+
+def my_prices(first=None, last=None):
+    """Mes prix envoyés à WuBook, du plus ancien au plus récent."""
+    return _frame(price_query(first=first, last=last, hotel=my_hotel().short, adults=2, sent=True))
+
+
+def latest_prices(first, last=None, adults=2, sent=None, offer=None):
+    """Dernier relevé de chaque nuit et chaque hôtel."""
+    return _frame(price_query(first=first, last=last, adults=adults, sent=sent, offer=offer, latest=True))
+
+
+def my_nights(first=None, last=None):
+    """Chambres libres, règle et événement de mes nuits, du plus ancien au plus récent."""
+    statement = select(EtatNuit).where(EtatNuit.hotel == my_hotel().short)
+    if first is not None:
+        statement = statement.where(EtatNuit.nuit >= _day(first))
+    if last is not None:
+        statement = statement.where(EtatNuit.nuit <= _day(last))
+    return _frame(statement.order_by(EtatNuit.releve_le, EtatNuit.nuit))
 
 
 def next_night_by_adults(days):
     """Nuit à relever parmi les `days` prochaines : la première jamais relevée, sinon la plus anciennement relevée."""
     today = pd.Timestamp.now().normalize()
     nights = pd.date_range(today, periods=max(1, int(days)))
-    with closing(_connect_to_read()) as db:
-        last = dict(db.execute(
-            "SELECT nuit, MAX(releve_le) FROM prix_par_adultes WHERE nuit BETWEEN ? AND ? GROUP BY nuit",
-            (_day(nights[0]), _day(nights[-1])),
-        ))
+    with open_to_read() as connection:
+        statement = (
+            select(PrixHotel.nuit, func.max(PrixHotel.releve_le))
+            .where(PrixHotel.adulte != 2, PrixHotel.nuit.between(_day(nights[0]), _day(nights[-1])))
+            .group_by(PrixHotel.nuit)
+        )
+        last = dict(connection.execute(statement).all())
     return min(nights, key=lambda night: last.get(_day(night), ""))
 
 
-def prices_by_adults(adults, first, last):
-    """Dernier relevé de chaque nuit et de chaque hôtel : nuit, hotel, prix, source, releve_le. Prix vide : aucune offre."""
-    first_day, last_day = _day(first), _day(last)
-    subquery = "SELECT nuit, hotel, prix, source, releve_le FROM prix_par_adultes WHERE adultes = ? AND nuit BETWEEN ? AND ?"
-    params = [int(adults), first_day, last_day]
-    if int(adults) == 2:
-        subquery += " UNION ALL SELECT nuit, hotel, prix, source, releve_le FROM prix_concurrents WHERE nuit BETWEEN ? AND ?"
-        params += [first_day, last_day]
-    with closing(_connect_to_read()) as db:
-        return pd.read_sql_query(
-            f"SELECT nuit, hotel, prix, source, MAX(releve_le) AS releve_le FROM ({subquery}) GROUP BY nuit, hotel",
-            db,
-            params=params,
-            parse_dates={"releve_le": "%Y-%m-%d %H:%M:%S", "nuit": "%Y-%m-%d"},
-        )
-
-
 def summary():
-    """Nombre de prix relevés, date du premier, première et dernière nuit, concurrents, taille en octets."""
-    with closing(_connect_to_read()) as db:
-        count, *dates = db.execute(
-            "SELECT COUNT(*), MIN(releve_le), MIN(nuit), MAX(nuit) FROM prix_concurrents"
-        ).fetchone()
-        hotels = [hotel for hotel, in db.execute("SELECT DISTINCT hotel FROM prix_concurrents ORDER BY hotel")]
+    """Nombre de prix relevés, date du premier, première et dernière nuit, autres hôtels, taille en octets."""
+    with open_to_read() as connection:
+        count, *dates = connection.execute(
+            select(func.count(), func.min(PrixHotel.releve_le), func.min(PrixHotel.nuit), func.max(PrixHotel.nuit))
+            .select_from(PrixHotel)
+        ).one()
+        hotels = list(connection.scalars(
+            select(PrixHotel.hotel)
+            .where(PrixHotel.hotel != my_hotel().short)
+            .distinct()
+            .order_by(PrixHotel.hotel)
+        ))
     since, first, last = (date and pd.Timestamp(date) for date in dates)
     size = db_path().stat().st_size if db_path().exists() else 0
     return {"count": count, "since": since, "first": first, "last": last, "hotels": hotels, "size": size}
@@ -214,7 +341,7 @@ def summary():
 
 def export_csv(first=None, last=None):
     """Dernier prix de chaque jour de relevé, au format d'import de MaReceptionniste."""
-    prices = competitor_prices(first, last)
+    prices = competitor_prices(first, last, offer=True)
     prices["date_releve"] = prices["releve_le"].dt.date
     prices = prices.drop_duplicates(["hotel", "nuit", "date_releve"], keep="last")
     prices = prices.sort_values(["hotel", "nuit", "releve_le"])
@@ -226,5 +353,5 @@ def export_csv(first=None, last=None):
 
 def backup():
     """Contenu d'une copie de la base, complète même si l'automate écrit au même moment."""
-    with closing(_connect_to_read()) as db:
-        return db.serialize()
+    with open_to_read() as connection:
+        return connection.connection.driver_connection.serialize()

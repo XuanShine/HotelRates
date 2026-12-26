@@ -193,6 +193,164 @@ class HotelsTests(unittest.TestCase):
         self.assertIsNone(found["LaPoste"].ville)
         self.assertEqual(database.read_settings().minutes_adultes, 45)
 
+    def test_merge_old_tables_from_eea628f(self):
+        # Exact schema of commit eea628f, filled in raw SQL.
+        def create_old_tables(db):
+            db.executescript("""
+                CREATE TABLE IF NOT EXISTS prix_concurrents (
+                    releve_le TEXT NOT NULL, nuit TEXT NOT NULL, hotel TEXT NOT NULL, prix REAL NOT NULL, source TEXT NOT NULL
+                );
+                CREATE TABLE IF NOT EXISTS mes_prix (
+                    releve_le TEXT NOT NULL, nuit TEXT NOT NULL, hotel TEXT NOT NULL, prix REAL,
+                    libre INTEGER, dispo INTEGER, maj TEXT, evenement TEXT
+                );
+                CREATE TABLE IF NOT EXISTS prix_par_adultes (
+                    releve_le TEXT NOT NULL, nuit TEXT NOT NULL, hotel TEXT NOT NULL, adultes INTEGER NOT NULL,
+                    prix REAL, source TEXT NOT NULL
+                );
+            """)
+            db.executemany(
+                "INSERT INTO prix_concurrents VALUES (?, ?, ?, ?, ?)",
+                [
+                    ("2026-12-20 08:00:00", "2027-05-12", "LaPoste", 70, "xotelo"),
+                    ("2026-12-20 08:00:00", "2027-05-12", "LaPoste", 75, "agoda"),  # same key: later rowid wins
+                    ("2026-12-21 09:00:00", "2027-05-13", "IbisCannes", 110, "trip"),
+                ],
+            )
+            db.executemany(
+                "INSERT INTO prix_par_adultes VALUES (?, ?, ?, ?, ?, ?)",
+                [
+                    ("2026-12-20 10:00:00", "2027-05-12", "Aroma", 2, 88, "xotelo"),
+                    ("2026-12-20 10:00:00", "2027-05-12", "LaPoste", 1, 65, "xotelo"),
+                    ("2026-12-20 10:00:00", "2027-05-12", "LaPoste", 3, None, "xotelo"),  # no offer: kept
+                ],
+            )
+            db.executemany(
+                "INSERT INTO mes_prix VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+                [
+                    ("2026-12-20 11:00:00", "2027-05-12", "Aroma", 92, 10, 32, "20", "Festival"),
+                    ("2026-12-20 12:00:00", "2027-05-12", "Aroma", 92, 8, 32, "20", "Festival"),  # same price, libre changed
+                    ("2026-12-20 13:00:00", "2027-05-13", "Aroma", None, 15, 32, None, None),  # NULL price: etatnuit only
+                ],
+            )
+            db.commit()
+
+        # Start from a database with user-edited hotels and settings, then add the old price tables.
+        with database.open_session() as session:
+            session.get(Hotel, "espritdazur").note_booking = 9.1
+            session.get(Settings, 1).prix_min = 55
+        with closing(sqlite3.connect(history.db_path())) as db:
+            create_old_tables(db)
+
+        with captured_logs() as logs:
+            database.fill_database()
+        self.assertEqual(len(logs), 1, logs)
+        self.assertIn("hotelrates-avant-fusion-", logs[0])
+
+        copies = sorted(history.db_path().parent.glob("hotelrates-avant-fusion-*.db"))
+        self.assertEqual(len(copies), 1)
+
+        with closing(sqlite3.connect(history.db_path())) as db:
+            tables = {name for name, in db.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+            self.assertTrue({"prixhotel", "etatnuit", "hotel", "reglages"} <= tables)
+            self.assertFalse(tables & {"prix_concurrents", "prix_par_adultes", "mes_prix"})
+            prices = db.execute(
+                "SELECT releve_le, nuit, hotel, prix, source, adulte FROM prixhotel "
+                "ORDER BY nuit, hotel, adulte, releve_le"
+            ).fetchall()
+            nights = db.execute(
+                "SELECT releve_le, nuit, hotel, libre, dispo, maj, evenement FROM etatnuit "
+                "ORDER BY nuit, hotel, releve_le"
+            ).fetchall()
+        self.assertEqual(prices, [
+            ("2026-12-20 10:00:00", "2027-05-12", "Aroma", 88.0, "xotelo", 2),
+            ("2026-12-20 11:00:00", "2027-05-12", "Aroma", 92.0, "wubook", 2),
+            ("2026-12-20 12:00:00", "2027-05-12", "Aroma", 92.0, "wubook", 2),
+            ("2026-12-20 10:00:00", "2027-05-12", "LaPoste", 65.0, "xotelo", 1),
+            ("2026-12-20 08:00:00", "2027-05-12", "LaPoste", 75.0, "agoda", 2),
+            ("2026-12-20 10:00:00", "2027-05-12", "LaPoste", None, "xotelo", 3),
+            ("2026-12-21 09:00:00", "2027-05-13", "IbisCannes", 110.0, "trip", 2),
+        ])
+        self.assertEqual(nights, [
+            ("2026-12-20 11:00:00", "2027-05-12", "Aroma", 10, 32, "20", "Festival"),
+            ("2026-12-20 12:00:00", "2027-05-12", "Aroma", 8, 32, "20", "Festival"),
+            ("2026-12-20 13:00:00", "2027-05-13", "Aroma", 15, 32, None, None),
+        ])
+
+        # The backup contains the exact pre-merge state.
+        with closing(sqlite3.connect(copies[0])) as copy_db:
+            self.assertEqual(copy_db.execute("SELECT COUNT(*) FROM prix_concurrents").fetchone(), (3,))
+            self.assertEqual(copy_db.execute("SELECT COUNT(*) FROM prix_par_adultes").fetchone(), (3,))
+            self.assertEqual(copy_db.execute("SELECT COUNT(*) FROM mes_prix").fetchone(), (3,))
+
+        # User edits in hotel and reglages survived.
+        self.assertEqual(database.find_hotel("EspritDAzur").note_booking, 9.1)
+        self.assertEqual(database.read_settings().prix_min, 55)
+
+        # A second start does nothing and creates no new backup.
+        with captured_logs() as logs:
+            database.fill_database()
+        self.assertEqual(logs, [])
+        self.assertEqual(sorted(history.db_path().parent.glob("hotelrates-avant-fusion-*.db")), copies)
+
+        # If an old process recreates the old tables, merging again produces no duplicates.
+        with closing(sqlite3.connect(history.db_path())) as db:
+            create_old_tables(db)
+        with captured_logs() as logs:
+            database.fill_database()
+        self.assertEqual(len(logs), 1, logs)
+        with closing(sqlite3.connect(history.db_path())) as db:
+            self.assertEqual(db.execute("SELECT COUNT(*) FROM prixhotel").fetchone(), (7,))
+            self.assertEqual(db.execute("SELECT COUNT(*) FROM etatnuit").fetchone(), (3,))
+
+    def test_merge_aborts_cleanly_when_backup_fails(self):
+        history.db_path().parent.mkdir(parents=True, exist_ok=True)
+        with closing(sqlite3.connect(history.db_path())) as db:
+            db.execute("CREATE TABLE prix_concurrents (releve_le TEXT, nuit TEXT, hotel TEXT, prix REAL, source TEXT)")
+            db.execute("INSERT INTO prix_concurrents VALUES ('2026-12-20 08:00:00', '2027-05-12', 'LaPoste', 70, 'xotelo')")
+            db.commit()
+
+        class FailingBackup(sqlite3.Connection):
+            def backup(self, *args, **kwargs):
+                raise OSError("disque plein")
+
+        real_connect = sqlite3.connect
+        with (
+            patch.object(database.sqlite3, "connect", side_effect=lambda *a, **kw: real_connect(*a, factory=FailingBackup, **kw)),
+            captured_logs() as logs,
+        ):
+            database.fill_database()
+        self.assertTrue(any(line.startswith("ERROR") for line in logs), logs)
+        with closing(sqlite3.connect(history.db_path())) as db:
+            self.assertEqual(db.execute("SELECT hotel, prix FROM prix_concurrents").fetchall(), [("LaPoste", 70.0)])
+        self.assertEqual(list(history.db_path().parent.glob("hotelrates-avant-fusion-*.db")), [])
+
+    def test_simultaneous_starts_merge_once_without_error(self):
+        for _ in range(3):
+            with data_folder(), captured_logs() as logs:
+                history.db_path().parent.mkdir(parents=True, exist_ok=True)
+                with closing(sqlite3.connect(history.db_path())) as db:
+                    db.execute("CREATE TABLE prix_concurrents (releve_le TEXT, nuit TEXT, hotel TEXT, prix REAL, source TEXT)")
+                    db.execute("INSERT INTO prix_concurrents VALUES ('2026-12-20 08:00:00', '2027-05-12', 'LaPoste', 70, 'xotelo')")
+                    db.commit()
+
+                ready = threading.Barrier(4)
+
+                def start():
+                    ready.wait()
+                    database.fill_database()
+
+                threads = [threading.Thread(target=start) for _ in range(4)]
+                for thread in threads:
+                    thread.start()
+                for thread in threads:
+                    thread.join()
+
+                self.assertFalse([line for line in logs if line.startswith("ERROR")], logs)
+                self.assertEqual(len(list(history.db_path().parent.glob("hotelrates-avant-fusion-*.db"))), 1)
+                with closing(sqlite3.connect(history.db_path())) as db:
+                    self.assertEqual(db.execute("SELECT COUNT(*) FROM prixhotel").fetchone(), (1,))
+
     def test_impossible_values_are_refused_and_nothing_is_saved(self):
         for wrong in ({"note_google": 8.4}, {"note_booking": 11}, {"etoiles": 6}, {"chambres": 0},
                       {"mon_hotel": True}, {"short": "LaPoste"}):

@@ -122,7 +122,7 @@ class YieldRevenueTests(unittest.TestCase):
         self.assertEqual({day: value for (_, day), value in self.wubook.prices.items()}, expected)
         self.assertEqual(self.feuille1.column("Aroma"), expected | {night(101): ""})
         self.assertEqual(self.feuille1.column("Libre"), dict.fromkeys(expected, 32) | {night(101): 32})
-        sent = history.my_prices("key").dropna(subset="prix")
+        sent = history.my_prices()
         self.assertEqual(dict(zip(sent["nuit"].dt.strftime("%d/%m/%Y"), sent["prix"])), expected)
 
     def test_a_refusal_stops_the_cycle_and_is_logged(self):
@@ -132,7 +132,7 @@ class YieldRevenueTests(unittest.TestCase):
                 scheduler.yield_revenue("key")
             self.assertTrue([line for line in logs if line.startswith("ERROR") and "Too many" in line])
             self.assertNotIn("INFO yield_revenue... DONE\n", logs)
-        self.assertTrue(history.my_prices("key").empty)
+        self.assertTrue(history.my_prices().empty)
 
     def test_logs_never_show_the_wubook_token(self):
         self.wubook.refusals = {"fetch_rooms_values": [-1, "Wrong login"]}

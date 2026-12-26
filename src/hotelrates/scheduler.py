@@ -14,7 +14,7 @@ from . import config
 from . import history
 from . import journal
 from .adapters import sheets
-from .clients import client_name, read_clients
+from .clients import read_clients
 from .database import fill_database, read_settings
 
 from loguru import logger
@@ -75,10 +75,9 @@ def start_history(sheet_key, copies=None):
     df, trip_key = veille_competitive.load_df_and_concurrents(sheet_key)
     saved = history.save_sheet_prices(df, trip_key)
     logger.info(f"{saved} price(s) taken from the Sheet")
-    hotel = client_name(sheet_key)
     for tab, day in (copies or {}).items():
-        if not history.has_copy(hotel, day):
-            saved = history.save_copy(hotel, sheets.load_df(sheet_key, tab), trip_key, day)
+        if not history.has_copy(day):
+            saved = history.save_copy(sheets.load_df(sheet_key, tab), trip_key, day)
             logger.info(f"{saved} row(s) taken from {tab}, copied on {day}")
     logger.info("start_history... DONE")
 
@@ -136,7 +135,7 @@ def yield_revenue(sheet_key):
     
     # Mise à jour des prix sur ChannelManager
     upload_price(sheet_key)
-    history.save_my_prices(client_name(sheet_key), df)
+    history.save_my_prices(df)
     logger.info("yield_revenue... DONE")
 
 

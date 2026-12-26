@@ -5,6 +5,7 @@ from pathlib import Path
 from unittest.mock import patch
 
 import httpx
+import pandas as pd
 
 sys.path[:0] = [str(Path(__file__).resolve().parents[1] / "src"), str(Path(__file__).parent)]
 
@@ -19,6 +20,7 @@ HOTELS = {"LaPoste": "g1-d1", "IbisCannes": "g1-d2", "IbisMouans": "g1-d3"}
 
 class SheetTests(unittest.TestCase):
     def setUp(self):
+        self.enterContext(data_folder())
         self.feuille1 = FakeWorksheet("Feuille1", [
             ["  ", "maj", "LaPoste", "IbisCannes", "IbisMouans"],
             [night(-1), "", "", "", ""],
@@ -29,14 +31,24 @@ class SheetTests(unittest.TestCase):
         self.enterContext(use_worksheets(self.feuille1))
         self.before = [list(row) for row in self.feuille1.grid]
 
-    def fetch(self, price):
-        return patch.object(veille_competitive, "fetch_price", return_value=(price, "xotelo"))
+    def fetch(self, price, source="xotelo"):
+        return patch.object(veille_competitive, "fetch_price", return_value=(price, source))
 
     def test_a_failed_refresh_keeps_the_known_price(self):
-        with self.fetch(0):
+        with self.fetch(0, None):
             scheduler.schedule_update_random_price("key", 30)
             scheduler.schedule_find_price_today("key")
         self.assertEqual(self.feuille1.grid, self.before)
+        self.assertTrue(history.competitor_prices().empty)
+
+    def test_no_offer_records_null_and_keeps_the_sheet_unchanged(self):
+        with self.fetch(None, "xotelo"):
+            scheduler.schedule_find_price_today("key")
+        self.assertEqual(self.feuille1.grid, self.before)
+        found = history.competitor_prices()
+        self.assertEqual(sorted(found["hotel"]), ["IbisCannes", "IbisMouans", "LaPoste"])
+        self.assertTrue(found["prix"].isna().all())
+        self.assertEqual(found["source"].unique().tolist(), ["xotelo"])
 
     def test_only_the_refreshed_price_is_written(self):
         with self.fetch(99) as fetch:
@@ -75,7 +87,7 @@ class SourceTests(unittest.TestCase):
 
     def test_an_absurd_price_falls_back_to_the_next_source(self):
         with (
-            patch.object(xotelo, "cost", return_value=4545),
+            patch.object(xotelo, "lowest_price", return_value=4545),
             patch.object(veille_competitive, "_agoda_price", return_value=0),
             patch.object(veille_competitive, "_trip_price", return_value=95) as trip,
         ):
@@ -83,10 +95,49 @@ class SourceTests(unittest.TestCase):
             self.assertEqual(found, (95, "trip"))
         trip.assert_called_once()
 
+    def test_xotelo_failure_and_absurd_price_record_nothing_when_others_fail(self):
+        day = veille_competitive.date(2027, 5, 12)
+        for effect in (ConnectionError("coupure"), 4545):
+            kwargs = {"side_effect": effect} if isinstance(effect, Exception) else {"return_value": effect}
+            with (
+                patch.object(xotelo, "lowest_price", **kwargs),
+                patch.object(veille_competitive, "_agoda_price", return_value=0),
+                patch.object(veille_competitive, "_trip_price", return_value=0),
+                captured_logs(),
+            ):
+                self.assertEqual(veille_competitive.fetch_price("LaPoste", "g1380878-d2184159", day), (0, None))
+                veille_competitive.find_price({"LaPoste": "g1380878-d2184159"}, day)
+        self.assertTrue(history.competitor_prices().empty)
+
+    def test_xotelo_no_offer_records_null_when_other_sources_find_nothing(self):
+        day = veille_competitive.date(2027, 5, 12)
+        with (
+            patch.object(xotelo, "lowest_price", return_value=None),
+            patch.object(veille_competitive, "_agoda_price", return_value=0),
+            patch.object(veille_competitive, "_trip_price", return_value=0),
+        ):
+            self.assertEqual(veille_competitive.fetch_price("LaPoste", "g1380878-d2184159", day), (None, "xotelo"))
+            df = veille_competitive.find_price({"LaPoste": "g1380878-d2184159"}, day)
+        self.assertTrue(pd.isna(df.loc[pd.Timestamp(day), "LaPoste"]))
+        found = history.competitor_prices(day, day, "LaPoste")
+        self.assertEqual(len(found), 1)
+        self.assertTrue(pd.isna(found["prix"].iloc[0]))
+        self.assertEqual(found["source"].iloc[0], "xotelo")
+
+    def test_xotelo_no_offer_uses_agoda_price_when_found(self):
+        day = veille_competitive.date(2027, 5, 12)
+        with (
+            patch.object(xotelo, "lowest_price", return_value=None),
+            patch.object(veille_competitive, "_agoda_price", return_value=88),
+            patch.object(veille_competitive, "_trip_price") as trip,
+        ):
+            self.assertEqual(veille_competitive.fetch_price("LaPoste", "g1380878-d2184159", day), (88, "agoda"))
+        trip.assert_not_called()
+
     def test_agoda_and_trip_receive_hotel_name_and_ville(self):
         day = veille_competitive.date(2027, 5, 12)
         with (
-            patch.object(xotelo, "cost", return_value=0),
+            patch.object(xotelo, "lowest_price", return_value=None),
             patch.object(scrape_agoda, "hotel_price", return_value=None) as agoda,
             patch.object(scrape_trip, "hotel_price", return_value=scrape_trip.HotelPrice("Hôtel de La Poste", "", 79)) as trip,
         ):
@@ -99,7 +150,7 @@ class SourceTests(unittest.TestCase):
         with database.open_session() as session:
             session.add(Hotel(id="mimosas", name="Hôtel des Mimosas", ville="Grasse", short="Mimosas", id_tripadvisor="g187224-d1"))
         with (
-            patch.object(xotelo, "cost", return_value=0),
+            patch.object(xotelo, "lowest_price", return_value=None),
             patch.object(scrape_agoda, "hotel_price", return_value=scrape_agoda.HotelPrice("Hôtel des Mimosas", "Grasse", 88)) as agoda,
             patch.object(scrape_trip, "hotel_price") as trip,
         ):
@@ -112,12 +163,12 @@ class SourceTests(unittest.TestCase):
         with database.open_session() as session:
             session.add(Hotel(id="f1", name="F1", short="F1", id_tripadvisor="g187247-d507525"))
         with (
-            patch.object(xotelo, "cost", return_value=0),
+            patch.object(xotelo, "lowest_price", return_value=None),
             patch.object(scrape_agoda, "hotel_price") as agoda,
             patch.object(scrape_trip, "hotel_price") as trip,
         ):
-            self.assertEqual(veille_competitive.fetch_price("F1", "g187247-d507525", day), (0, None))
-            self.assertEqual(veille_competitive.fetch_price("Inconnu", "g0-d0", day), (0, None))
+            self.assertEqual(veille_competitive.fetch_price("F1", "g187247-d507525", day), (None, "xotelo"))
+            self.assertEqual(veille_competitive.fetch_price("Inconnu", "g0-d0", day), (None, "xotelo"))
         agoda.assert_not_called()
         trip.assert_not_called()
 
@@ -185,11 +236,25 @@ class SourceTests(unittest.TestCase):
             (2, {"Aroma": 70.0}),
             (3, {"Aroma": 80.0, "Esprit": 80.0}),
         ):
-            found = history.prices_by_adults(adults, chosen_night, chosen_night).set_index("hotel")["prix"].to_dict()
+            found = history.latest_prices(chosen_night, chosen_night, adults=adults, sent=False).set_index("hotel")["prix"].to_dict()
             self.assertEqual(found, expected)
-        four = history.prices_by_adults(4, chosen_night, chosen_night).set_index("hotel")
+        four = history.latest_prices(chosen_night, chosen_night, adults=4, sent=False).set_index("hotel")
         self.assertEqual(four.loc["Aroma", "prix"], 90.0)
         self.assertTrue(four["prix"].isna().loc["Esprit"])
+
+    def test_night_without_offer_is_not_picked_again_immediately(self):
+        hotels = [
+            Hotel(id="aroma", name="Hotel Panorama", short="Aroma", id_tripadvisor="g1-d0", mon_hotel=True),
+            Hotel(id="laposte", name="Hotel de la Poste", short="LaPoste", id_tripadvisor="g1-d1", concurrent=True),
+        ]
+        with (
+            patch.object(database, "first_hotels", lambda: hotels),
+            patch.object(xotelo, "lowest_price", return_value=None),
+        ):
+            first_night, count = veille_competitive.update_prices_by_adults(10)
+            second_night, _ = veille_competitive.update_prices_by_adults(10)
+        self.assertEqual(count, 7)
+        self.assertEqual(second_night, first_night + pd.Timedelta(days=1))
 
     def test_update_prices_by_adults_tolerates_one_failing_hotel_and_raises_if_all_fail(self):
         hotels = [
@@ -210,8 +275,8 @@ class SourceTests(unittest.TestCase):
             chosen_night, count = veille_competitive.update_prices_by_adults(10)
         self.assertEqual(count, 5)  # 4 for Aroma + 1 (adults=1) kept for LaPoste before error on 3
         self.assertTrue(any("LaPoste" in line for line in logs), logs)
-        self.assertEqual(set(history.prices_by_adults(1, chosen_night, chosen_night)["hotel"]), {"Aroma", "LaPoste"})
-        self.assertEqual(set(history.prices_by_adults(4, chosen_night, chosen_night)["hotel"]), {"Aroma"})
+        self.assertEqual(set(history.latest_prices(chosen_night, chosen_night, adults=1, sent=False)["hotel"]), {"Aroma", "LaPoste"})
+        self.assertEqual(set(history.latest_prices(chosen_night, chosen_night, adults=4, sent=False)["hotel"]), {"Aroma"})
 
         with (
             patch.object(database, "first_hotels", lambda: hotels),
@@ -222,7 +287,7 @@ class SourceTests(unittest.TestCase):
             veille_competitive.update_prices_by_adults(10)
         # Next night (day+1) was picked and nothing was saved for it.
         next_night = chosen_night + veille_competitive.pd.Timedelta(days=1)
-        self.assertTrue(history.prices_by_adults(1, next_night, next_night).empty)
+        self.assertTrue(history.latest_prices(next_night, next_night, adults=1, sent=False).empty)
 
     def test_trip_amounts(self):
         amounts = {"177 €": 177, "1\u202f234 €": 1234, "89,50\xa0€": 89.5, "1.234 €": None, "Complet": None, "": None}

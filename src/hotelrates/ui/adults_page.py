@@ -67,7 +67,7 @@ class AdultsView:
         self.days, self.minutes = current.jours_suivis, current.minutes_adultes
         self.today = pd.Timestamp.now().normalize()
         last = self.today + pd.Timedelta(days=self.days - 1)
-        self.readings = await run.io_bound(history.prices_by_adults, self.adults, self.today, last)
+        self.readings = await run.io_bound(history.latest_prices, self.today, last, adults=self.adults, sent=False)
         self.hotels = _ordered_hotels(await run.io_bound(read_hotels))
         self.spinner.visible = False
         self.show()

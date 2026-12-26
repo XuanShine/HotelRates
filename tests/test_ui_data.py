@@ -13,7 +13,7 @@ import requests
 
 sys.path[:0] = [str(Path(__file__).resolve().parents[1] / "src"), str(Path(__file__).parent)]
 
-from fakes import COMPETITORS, FakeWorksheet, change_settings, data_folder, night, use_worksheets
+from fakes import COMPETITORS, FakeWorksheet, captured_logs, change_settings, data_folder, night, use_worksheets
 from hotelrates import config, database, history, price
 from hotelrates.adapters import sheets
 from hotelrates.models import Hotel
@@ -144,6 +144,45 @@ class SheetTests(unittest.TestCase):
         self.assertEqual(self.sheet.nights.loc[day(4), "price"], 600)
         self.assertEqual(data.key_figures(self.sheet.nights)["to_check"], 3)
 
+    def test_database_overrides_sheet_and_sheet_fills_gaps(self):
+        with patch.object(history, "_now", return_value="2026-12-20 09:00:00"):
+            history.save_competitor_price(day(0), "LaPoste", 77, "agoda")  # overrides Sheet 60
+            history.save_competitor_price(day(0), "Casabella", None, "xotelo")  # no offer overrides Sheet 70
+            history.save_my_prices(pd.DataFrame({"Aroma": [88], "Libre": [10], "Dispo": [32]}, index=[day(0)]))
+        sheet = data.read_sheet("key", fresh=True)
+        # DB overrides Sheet where present; Sheet fills where DB has no reading.
+        self.assertEqual(sheet.competitors.loc[day(0), "LaPoste"], 77)
+        self.assertTrue(pd.isna(sheet.competitors.loc[day(0), "Casabella"]))  # no offer wins over Sheet 70
+        self.assertEqual(sheet.competitors.loc[day(0), "BestWestern"], 80)  # from Sheet
+        self.assertEqual(sheet.nights.loc[day(0), "price"], 88)  # wubook price wins over Sheet 45
+        self.assertEqual(sheet.nights.loc[day(0), "sheet_price"], 45)
+        self.assertEqual(sheet.nights.loc[day(1), "price"], 100)  # no wubook in DB -> Sheet fallback
+
+        # night_prices keeps the date and source for the no-offer reading too.
+        lines = {line["hotel"]: line for line in sheet.night_prices(day(0), history.competitor_prices(day(0), day(0)))}
+        self.assertIsNone(lines["Casabella"]["price"])
+        self.assertEqual((lines["Casabella"]["source"], lines["Casabella"]["read_at"]), ("xotelo", pd.Timestamp("2026-12-20 09:00:00")))
+
+        # Rule preview still follows the Sheet, unchanged by DB readings.
+        self.assertEqual(sheet.price_with_rule(day(0), ""), self.sheet.price_with_rule(day(0), ""))
+
+    def test_broken_database_falls_back_to_sheet_prices(self):
+        history.db_path().write_bytes(b"pas une base sqlite" * 50)
+        with captured_logs() as logs:
+            sheet = data.read_sheet("key", fresh=True)
+        self.assertTrue(any(line.startswith("WARNING Historique illisible") for line in logs), logs)
+        self.assertEqual(sheet.competitors.loc[day(0), "LaPoste"], 60)
+        self.assertEqual(sheet.nights.loc[day(0), "price"], 45)
+
+    def test_copy_at_midnight_does_not_override_sheet_price(self):
+        copy = pd.DataFrame({"Aroma": [300], "Libre": [10], "Dispo": [32]}, index=[day(0)])
+        history.save_copy(copy, [], day(-30))  # releve_le at 00:00:00
+        sheet = data.read_sheet("key", fresh=True)
+        self.assertEqual(sheet.nights.loc[day(0), "price"], 45)  # Sheet price kept, copy ignored
+        with patch.object(history, "_now", return_value="2026-12-26 10:15:00"):
+            history.save_my_prices(pd.DataFrame({"Aroma": [92], "Libre": [10], "Dispo": [32]}, index=[day(0)]))
+        self.assertEqual(data.read_sheet("key", fresh=True).nights.loc[day(0), "price"], 92)
+
     def test_the_last_reading_dates_the_price(self):
         with patch.object(history, "_now", return_value="2026-12-20 08:00:00"):
             history.save_competitor_price(day(0), "LaPoste", 60, "xotelo")
@@ -264,43 +303,74 @@ class EvolutionTests(unittest.TestCase):
         return [[None if pd.isna(value) else value for value in row] for row in frame.values.tolist()]
 
     def test_each_reading_is_compared_with_the_previous_one(self):
-        prices, changes = data.evolution(history.competitor_prices())
+        prices, changes, no_offer = data.evolution(history.competitor_prices())
         self.assertEqual([day.day for day in prices.columns], [1, 2, 3, 4])
         self.assertEqual(self.rows(prices), [[82, None, 75, 75], [None, 70, None, 90]])
         self.assertEqual(self.rows(changes), [[None, None, -7, 0], [None, None, None, 20]])
+        self.assertFalse(no_offer.any().any())
 
     def test_past_nights_are_aligned_on_the_days_before_each_night(self):
-        prices, changes = data.evolution(history.competitor_prices(), before_night=True)
+        prices, changes, no_offer = data.evolution(history.competitor_prices(), before_night=True)
         self.assertEqual(list(prices.columns), [-32, -30, -29])
         self.assertEqual(self.rows(prices), [[82, 75, 75], [70, 90, None]])
         self.assertEqual(self.rows(changes), [[None, -7, 0], [None, 20, None]])
+        self.assertFalse(no_offer.any().any())
 
     def test_readings_long_before_the_night_only_give_the_change(self):
         with patch.object(history, "_now", return_value="2026-05-16 00:00:00"):
             history.save_competitor_price("2027-01-02", "LaPoste", 100, "sheet")
-        prices, changes = data.evolution(history.competitor_prices(), before_night=True)
+        prices, changes, _ = data.evolution(history.competitor_prices(), before_night=True)
         self.assertEqual(list(prices.columns), [-32, -30, -29])
         self.assertEqual(self.rows(changes)[0], [-18, -7, 0])
 
     def test_a_price_copied_from_the_sheet_after_the_night_is_its_last_price(self):
         with patch.object(history, "_now", return_value="2027-01-10 08:00:00"):
             history.save_competitor_price("2027-01-02", "LaPoste", 99, "sheet")
-        prices, changes = data.evolution(history.competitor_prices(), before_night=True)
+        prices, changes, _ = data.evolution(history.competitor_prices(), before_night=True)
         self.assertEqual(list(prices.columns), [-32, -30, -29, 0])
         self.assertEqual((prices.iloc[0, -1], changes.iloc[0, -1]), (99, 24))
 
+    def test_evolution_tracks_no_offer_days_and_same_day_override(self):
+        # Day 5: no offer only; Day 6: price 80 then no offer the same day; Day 7: price 90 (variation vs 75 on day 4)
+        for moment, value in (
+            ("2026-12-05 08:00:00", None),
+            ("2026-12-06 08:00:00", 80),
+            ("2026-12-06 12:00:00", None),
+            ("2026-12-07 08:00:00", 90),
+        ):
+            with patch.object(history, "_now", return_value=moment):
+                history.save_competitor_price("2027-01-02", "LaPoste", value, "xotelo")
+        readings = history.competitor_prices(hotel="LaPoste")
+        prices, changes, no_offer = data.evolution(readings)
+        self.assertEqual([d.day for d in prices.columns], [1, 2, 3, 4, 5, 6, 7])
+        self.assertEqual(self.rows(prices)[0], [82, None, 75, 75, None, None, 90])
+        self.assertEqual(self.rows(changes)[0], [None, None, -7, 0, None, None, 15])
+        self.assertEqual(no_offer.iloc[0].tolist(), [False, False, False, False, True, True, False])
+        self.assertEqual(data.reading_days(readings), 7)
+
+        # Hotel with only no-offer readings still produces a full grid with no_offer=True on read days.
+        with patch.object(history, "_now", return_value="2026-12-05 09:00:00"):
+            history.save_competitor_price("2027-01-02", "Casabella", None, "xotelo")
+        casabella = history.competitor_prices(hotel="Casabella")
+        c_prices, c_changes, c_no_offer = data.evolution(casabella)
+        self.assertEqual(c_prices.shape, (1, 1))
+        self.assertTrue(c_prices.isna().all().all())
+        self.assertTrue(c_changes.isna().all().all())
+        self.assertTrue(c_no_offer.iloc[0, 0])
+        self.assertEqual(data.reading_days(casabella), 1)
+
     def test_a_night_day_by_day(self):
-        history.save_my_prices("Aroma", pd.DataFrame(
+        history.save_my_prices(pd.DataFrame(
             {"Aroma": 88.5, "Libre": 3, "Dispo": 32}, index=[day(1)]
         ))
         with patch.object(history, "_now", return_value="2026-12-03 18:00:00"):
             for hotel, value in (("IbisCannes", 85), ("BnBMouans", 4545)):
                 history.save_competitor_price("2027-01-02", hotel, value, "xotelo")
-        prices = data.by_day(history.competitor_prices("2027-01-02", "2027-01-02"), history.my_prices("Aroma", "2027-01-02", "2027-01-02"))
+        prices = data.by_day(history.competitor_prices("2027-01-02", "2027-01-02"), history.my_prices("2027-01-02", "2027-01-02"))
         self.assertEqual([day.day for day in prices.index], [1, 2, 3, 4])
         self.assertEqual(prices["LaPoste"].tolist(), [82, 82, 75, 75])  # known until the next reading
         self.assertTrue(prices["BnBMouans"].isna().all())  # absurd
-        self.assertEqual(data.by_day(history.competitor_prices(day(1), day(1)), history.my_prices("Aroma"))["Aroma"].tolist(), [88.5])
+        self.assertEqual(data.by_day(history.competitor_prices(day(1), day(1)), history.my_prices())["Aroma"].tolist(), [88.5])
 
     def test_last_prices_events_and_empty_history(self):
         last = data.last_prices(history.competitor_prices())
@@ -309,15 +379,18 @@ class EvolutionTests(unittest.TestCase):
         self.assertEqual(data.reading_days(history.competitor_prices()), 4)
         nothing = history.competitor_prices(hotel="IbisCannes")
         self.assertTrue(data.evolution(nothing)[0].empty)
-        self.assertTrue(data.by_day(nothing, history.my_prices("Aroma")).empty)
-        self.assertTrue(data.last_prices(history.my_prices("Aroma")).empty)
+        self.assertTrue(data.by_day(nothing, history.my_prices()).empty)
+        with patch.object(history, "_now", return_value="2026-12-05 08:00:00"):
+            history.save_competitor_price("2027-01-05", "Casabella", None, "xotelo")
+        self.assertTrue(data.by_day(history.competitor_prices("2027-01-05", "2027-01-05")).empty)
+        self.assertTrue(data.last_prices(history.my_prices()).empty)
         self.assertEqual(data.reading_days(nothing), 0)
-        self.assertEqual(data.last_events(history.my_prices("Aroma")), {})
+        self.assertEqual(data.last_events(history.my_nights()), {})
         for event in ("Mipim", "Festival de Cannes"):
-            history.save_my_prices("Aroma", pd.DataFrame(
+            history.save_my_prices(pd.DataFrame(
                 {"Aroma": 90, "Libre": 3, "Dispo": 32, "Evenement": [event, ""]}, index=[day(1), day(2)]
             ))
-        self.assertEqual(data.last_events(history.my_prices("Aroma")), {day(1): "Festival de Cannes"})
+        self.assertEqual(data.last_events(history.my_nights()), {day(1): "Festival de Cannes"})
 
     def test_periods(self):
         periods = data.periods(pd.Timestamp("2026-12-13"), pd.Timestamp("2027-02-28"))

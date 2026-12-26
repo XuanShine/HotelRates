@@ -1,7 +1,7 @@
 """Pages Paramètres : mon hôtel, la liste des hôtels, et les réglages de l'automate."""
 from nicegui import run, ui
 
-from ..database import followed, read_hotels, read_settings
+from ..database import followed, my_hotel, read_hotels, read_settings
 from ..models import Hotel
 from . import data, settings, theme
 from .formats import MISSING, number, plural
@@ -75,7 +75,7 @@ async def _save(button, fields, action, *args):
 
 def my_hotel_page():
     with theme.frame("/parametres/hotel"):
-        hotel = next(hotel for hotel in read_hotels() if hotel.mon_hotel)
+        hotel = my_hotel()
 
         async def save():
             if await _save(button, fields, settings.save_hotel, hotel.id):
