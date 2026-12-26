@@ -2,6 +2,7 @@
 import sys
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
 import numpy as np
 import pandas as pd
@@ -58,10 +59,16 @@ class UploadTests(unittest.TestCase):
         ])
 
     def test_refusals_are_errors(self):
-        for method in ("acquire_token", "update_plan_prices"):
-            self.wubook.refusals = {method: [-10, "Too many requests"]}
-            with self.assertRaisesRegex(wubook_api.WubookError, "Too many requests"):
-                upload_prices_df(feuille2({0: 80}))
+        self.wubook.refusals = {"update_plan_prices": [-10, "Too many requests"]}
+        with self.assertRaisesRegex(wubook_api.WubookError, "Too many requests"):
+            upload_prices_df(feuille2({0: 80}))
+        self.assertEqual(self.in_wubook(), {})
+
+    def test_a_missing_or_wrong_token_is_an_error(self):
+        for token, message in ((None, "WUBOOK_TOKEN is not set"), ("", "WUBOOK_TOKEN is not set"), ("old", "Wrong token")):
+            with patch.object(wubook_api, "token", token):
+                with self.assertRaisesRegex(wubook_api.WubookError, message):
+                    upload_prices_df(feuille2({0: 80}))
         self.assertEqual(self.in_wubook(), {})
 
     def test_everything_is_sent_when_current_prices_are_unknown(self):

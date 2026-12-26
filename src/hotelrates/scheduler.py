@@ -33,7 +33,7 @@ def setup_logging():
         format="<green>{time:YYYY-MM-DD HH:mm:ss}</green> | <level>{level: <8}</level> | <cyan>{name}</cyan>:<cyan>{function}</cyan>:<cyan>{line}</cyan> - <level>{message}</level>",
         colorize=True,
         enqueue=True,  # Important pour Docker : gère les logs de manière asynchrone (thread-safe)
-        diagnose=False  # Sinon une erreur WuBook affiche le mot de passe et la clé dans les logs
+        diagnose=False  # Sinon une erreur WuBook affiche le jeton dans les logs
     )
 
     # 4. Le même journal dans un fichier, pour l'interface

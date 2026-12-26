@@ -109,7 +109,7 @@ class FakeWubook:
         self._patch = patch.multiple(
             wubook_api,
             url=f"http://127.0.0.1:{self._server.server_address[1]}/",
-            user="the-user", password="the-password", pkey="the-pkey", lcode="1",
+            token="the-token", lcode="1",
             RPC_TIMEOUT=5, RPC_BACKOFF_SECONDS=0,
         )
         self._patch.start()
@@ -122,13 +122,9 @@ class FakeWubook:
         self._thread.join()
 
     def _dispatch(self, method, params):
+        if params[0] != "the-token":
+            return [-1, "Wrong token"]
         return self.refusals.get(method) or [0, getattr(self, method)(*params)]
-
-    def acquire_token(self, user, password, pkey):
-        return "token"
-
-    def release_token(self, token):
-        return ""
 
     def fetch_rooms_values(self, token, lcode, dfrom, dto):
         free = {"329039": self.free_rooms}

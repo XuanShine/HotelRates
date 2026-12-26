@@ -134,8 +134,8 @@ class YieldRevenueTests(unittest.TestCase):
             self.assertNotIn("INFO yield_revenue... DONE\n", logs)
         self.assertTrue(history.my_prices("key").empty)
 
-    def test_logs_never_show_the_wubook_credentials(self):
-        self.wubook.refusals = {"acquire_token": [-1, "Wrong login"]}
+    def test_logs_never_show_the_wubook_token(self):
+        self.wubook.refusals = {"fetch_rooms_values": [-1, "Wrong login"]}
         with contextlib.redirect_stdout(io.StringIO()) as output:
             scheduler.setup_logging()
             scheduler.yield_revenue("key")
@@ -145,8 +145,7 @@ class YieldRevenueTests(unittest.TestCase):
         for text in (output.getvalue(), journal):
             self.assertIn("yield_revenue... FAILED", text)
             self.assertIn("Wrong login", text)
-            for secret in (wubook_api.user, wubook_api.password, wubook_api.pkey):
-                self.assertNotIn(secret, text)
+            self.assertNotIn(wubook_api.token, text)
 
 
 if __name__ == "__main__":

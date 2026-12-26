@@ -76,6 +76,8 @@ L'interface remplit la colonne `maj` du Sheet. On peut aussi l'écrire à la mai
 
 | Option de `.env` | Effet | Par défaut |
 |---|---|---|
+| `WUBOOK_TOKEN` | jeton permanent, à créer sur https://wubook.net/wauth/wauth/dash/wired/ | |
+| `WUBOOK_LCODE` | numéro de l'hôtel dans WuBook | |
 | `UI_PASSWORD` | mot de passe de l'interface, fermée sans lui | |
 | `UI_HOST`, `UI_PORT` | adresse et port de l'interface | `127.0.0.1`, `8080` |
 | `MIN_PRICE`, `MAX_PRICE` | bornes des prix envoyés à WuBook, en euros | `45`, `600` |

@@ -19,7 +19,7 @@ def write_to_file():
         logger.add(
             data_dir() / "automate.log", level="INFO", format=FORMAT, encoding="utf-8",
             rotation="5 MB", retention=3,
-            diagnose=False,  # sinon une erreur WuBook écrit le mot de passe dans le fichier
+            diagnose=False,  # sinon une erreur WuBook écrit le jeton dans le fichier
         )
     except OSError as e:
         logger.warning(f"Journal non gardé dans {data_dir()}: {e}")

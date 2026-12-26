@@ -52,10 +52,9 @@ url = "https://wired.wubook.net/xrws/"
 # TODO: faire attention au fichier de logs
 
 # LOAD ID
-user = os.getenv('WUBOOK_USER')
-pkey = os.getenv('WUBOOK_PKEY')
+# Permanent token, created on https://wubook.net/wauth/wauth/dash/wired/
+token = os.getenv('WUBOOK_TOKEN')
 lcode = os.getenv('WUBOOK_LCODE')
-password = os.getenv('WUBOOK_PASSWORD')
 
 # A stalled WuBook TCP connection used to block the scheduler forever
 # (no socket timeout on xmlrpc.client.ServerProxy).
@@ -204,28 +203,24 @@ def _checked_call(server, method, *args):
 
 
 class Wubook:
+    """WuBook server, and the permanent token to send first in every call.
+
+    https://tdocs.wubook.net/wired/auth.html
+    """
+
     def __init__(self):
+        if not token:
+            raise WubookError("WUBOOK_TOKEN is not set")
         self.server = _server_proxy(url)
-        self.token = _checked_call(self.server, "acquire_token", user, password, pkey)
-        logger.info("Server connected")
 
     def __enter__(self):
-        return self.server, self.token
+        return self.server, token
 
     def __exit__(self, exception_type, exception_value, exception_traceback):
         if exception_type is not None:
             logger.error(exception_value)
             logger.error(exception_traceback)
-        # Release even after a failed call so a timed-out cycle does not leak
-        # the token and block the next acquire_token.
-        try:
-            self.server.release_token(self.token)
-        except Exception as exc:
-            logger.warning(
-                f"Error while releasing token from wubook server: {exc!r}"
-            )
-        else:
-            logger.info("Server disconnected")
+        _close_proxy(self.server)
         return False
 
 
