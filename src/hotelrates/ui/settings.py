@@ -1,0 +1,182 @@
+"""Ce que les pages Paramètres contrôlent et enregistrent dans la base, sans rien qui dépende de NiceGUI."""
+import re
+import unicodedata
+
+from sqlalchemy.exc import DBAPIError
+from sqlmodel import select
+
+from .. import history
+from ..database import open_session
+from ..models import Hotel, Settings
+from . import data
+from .formats import number, plural
+
+
+class Refused(Exception):
+    """Saisie refusée. `fields` : {champ: message à afficher dessous}."""
+
+    def __init__(self, message=None, **fields):
+        super().__init__(message or f"{plural(len(fields), 'champ')} à corriger")
+        self.fields = fields
+
+
+def explain(error):
+    """Message affichable pour un enregistrement manqué."""
+    if isinstance(error, Refused):
+        return str(error)
+    if isinstance(error, DBAPIError):
+        if "readonly" in str(error.orig):
+            return "L'interface n'a pas le droit d'écrire dans le dossier data"
+        return f"La base de données a refusé : {error.orig}"
+    return data.explain(error)
+
+
+# --- Contrôle de chaque champ : la valeur à enregistrer, ou ValueError avec le message à afficher ---
+
+def _text(value):
+    if not (value or "").strip():
+        raise ValueError("À remplir")
+    return value.strip()
+
+
+def _number(low, high, decimals=0, required=False):
+    def check(value):
+        if value is None:
+            if required:
+                raise ValueError("À remplir")
+            return None
+        if not low <= value <= high or value != round(value, decimals):
+            raise ValueError(f"Nombre {'entier ' if not decimals else ''}entre {number(low)} et {number(high)}"
+                             + (", une décimale au plus" if decimals == 1 else ""))
+        return value if decimals else int(value)
+    return check
+
+
+def _tripadvisor(value):
+    """L'identifiant, tel quel ou pris dans l'adresse de la page."""
+    found = re.search(r"g\d+-d\d+", value or "")
+    if not found:
+        raise ValueError("Adresse d'une page TripAdvisor attendue, ou identifiant comme g187224-d219923")
+    return found[0]
+
+
+def _url(value):
+    value = (value or "").strip()
+    if value and not re.match(r"https?://\S+$", value):
+        raise ValueError("Adresse attendue, commençant par https://")
+    return value or None
+
+
+def _column(value):
+    """Titre d'une colonne du Sheet."""
+    value = _text(value)
+    if not re.fullmatch(r"[A-Za-z0-9]{2,20}", value):
+        raise ValueError("2 à 20 lettres sans accent ou chiffres, sans espace")
+    return value
+
+
+def _time(value):
+    if not re.fullmatch(r"([01]\d|2[0-3]):[0-5]\d", value or ""):
+        raise ValueError("Heure attendue, par exemple 01:10")
+    return value
+
+
+_minutes = _number(5, 1440, required=True)  # moins de 5 minutes approcherait des quotas de WuBook et de Google
+_price = _number(10, 2000, decimals=2, required=True)
+
+HOTEL = {
+    "name": _text, "short": _column, "concurrent": bool, "id_tripadvisor": _tripadvisor, "url_expedia": _url,
+    "etoiles": _number(0, 5), "chambres": _number(1, 2000),
+    "note_booking": _number(0, 10, decimals=1), "note_google": _number(0, 5, decimals=1),
+}
+SETTINGS = {
+    "jours_suivis": _number(1, 365, required=True), "minutes_releve": _minutes, "minutes_prix_manquant": _minutes,
+    "heure_ce_soir": _time, "minutes_calcul": _minutes, "prix_min": _price, "prix_max": _price,
+}
+
+
+def _checked(form, checks):
+    values, wrong = {}, {}
+    for name, value in form.items():
+        try:
+            values[name] = checks[name](value)
+        except ValueError as error:
+            wrong[name] = str(error)
+    if wrong:
+        raise Refused(**wrong)
+    return values
+
+
+# --- Hôtels ---
+
+def save_hotel(hotel_id, form):
+    values = _checked(form, HOTEL)
+    with open_session() as session:
+        hotel = _find(session, hotel_id)
+        _refuse_duplicate(session, values["id_tripadvisor"], hotel_id)
+        hotel.sqlmodel_update(values)
+        _keep_a_competitor(session)
+
+
+def add_hotel(sheet_key, form):
+    values = _checked(form, HOTEL)
+    column = values["short"]
+    sheet = data.read_sheet(sheet_key)
+    known = sheet.df[column].map(history.cell_text).notna().any() if column in sheet.df else False
+    if column.lower() in map(str.lower, data.OWN_COLUMNS) or known and column not in history.summary()["hotels"]:
+        raise Refused(short="Cette colonne du Sheet sert à autre chose")
+    with open_session() as session:
+        hotels = session.exec(select(Hotel)).all()
+        if column.lower() in {name.lower() for hotel in hotels for name in (hotel.id, hotel.short)}:
+            raise Refused(short="Déjà pris par un autre hôtel")
+        _refuse_duplicate(session, values["id_tripadvisor"])
+        session.add(Hotel(id=column.lower(), **values))
+
+
+def remove_hotel(hotel_id):
+    """Ses prix passés restent dans l'historique, et sa colonne dans le Sheet."""
+    with open_session() as session:
+        session.delete(_find(session, hotel_id))
+        _keep_a_competitor(session)
+
+
+def column_name(name):
+    """Titre de colonne proposé : « Hôtel des Mimosas » donne « HotelDesMimosas »."""
+    plain = unicodedata.normalize("NFKD", name or "").encode("ascii", "ignore").decode()
+    return "".join(word[0].upper() + word[1:] for word in re.findall(r"[A-Za-z0-9]+", plain))[:20]
+
+
+def _find(session, hotel_id):
+    hotel = session.get(Hotel, hotel_id)
+    if hotel is None:
+        raise Refused("Cet hôtel n'est plus dans la liste")
+    return hotel
+
+
+def _refuse_duplicate(session, id_tripadvisor, hotel_id=None):
+    other = session.exec(select(Hotel).where(Hotel.id_tripadvisor == id_tripadvisor, Hotel.id != (hotel_id or ""))).first()
+    if other:
+        raise Refused(id_tripadvisor=f"C'est la page de {other.name}, déjà dans la liste")
+
+
+def _keep_a_competitor(session):
+    if session.exec(select(Hotel).where(Hotel.concurrent)).first() is None:
+        raise Refused("Il faut garder au moins un concurrent : mes prix se calculent à partir des leurs")
+
+
+# --- Réglages de l'automate ---
+
+def save_settings(form):
+    values = _checked(form, SETTINGS)
+    if values["prix_min"] >= values["prix_max"]:
+        raise Refused(prix_max="Doit dépasser le prix minimum")
+    with open_session() as session:
+        session.get(Settings, 1).sqlmodel_update(values)
+
+
+def rereading(hotels, nights, minutes):
+    """Délai moyen entre deux relevés du même prix, avec un prix pris au hasard toutes les `minutes`."""
+    hours = hotels * nights * minutes / 60
+    if hours < 48:
+        return f"toutes les {plural(max(1, round(hours)), 'heure')}"
+    return f"tous les {plural(round(hours / 24), 'jour')}"

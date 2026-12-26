@@ -1,42 +1,44 @@
-"""Page Automate : ses tâches, son journal et ses réglages."""
+"""Page Automate : ses tâches et son journal."""
 from nicegui import run, ui
 
-from .. import journal, price
-from ..clients import read_clients
-from ..limits import MAX_PRICE, MIN_PRICE
+from .. import journal
+from ..database import read_settings
 from . import data, theme
-from .formats import ago, euros
+from .formats import ago
 
-# Tâches de scheduler.load_clients : nom dans le journal, titre, fréquence.
+# Tâches de scheduler : nom dans le journal, titre, fréquence. Les {champs} sont ceux de models.Settings.
 JOBS = (
-    ("yield_revenue", "Calculer les prix et les envoyer à WuBook", "toutes les 10 minutes"),
-    ("update_random_price", "Relever un prix au hasard sur les {days} prochains jours", "toutes les 10 minutes"),
-    ("fill_one_missing_price_random", "Relever un prix manquant", "toutes les 7 à 13 minutes"),
-    ("find_price_today", "Relever tous les prix de ce soir", "chaque jour à 1 h 10"),
-    ("cleanup", "Retirer du Sheet les nuits passées", "chaque jour à 0 h 05"),
+    ("yield_revenue", "Calculer les prix et les envoyer à WuBook", "toutes les {minutes_calcul} minutes"),
+    ("update_random_price", "Relever un prix au hasard sur les {jours_suivis} prochaines nuits", "toutes les {minutes_releve} minutes"),
+    ("fill_one_missing_price_random", "Relever un prix manquant", "toutes les {minutes_prix_manquant} minutes environ"),
+    ("find_price_today", "Relever tous les prix de ce soir", "chaque jour à {heure_ce_soir}"),
+    ("cleanup", "Retirer du Sheet les nuits passées", "chaque jour à 00:05"),
     ("UPDATE_GO", "Mise à jour demandée avec le bouton", "sur demande"),
 )
 TITLES = {name: title.partition(" sur les ")[0] for name, title, _ in JOBS} | {
     "start_history": "Copier les prix du Sheet dans l'historique",
     "watch_config": "Lire la demande de mise à jour",
+    "watch_settings": "Appliquer les paramètres",
 }
 JOURNAL_LINES = 200
 
 
 def page():
-    with theme.frame("/automate") as (name, sheet_key):
-        AutomationView(name, sheet_key)
+    with theme.frame("/automate") as (_, sheet_key):
+        AutomationView(sheet_key)
 
 
 class AutomationView:
-    def __init__(self, name, sheet_key):
-        self.days = read_clients()[name].get("days", 30)
+    def __init__(self, sheet_key):
         self.sheet_key = sheet_key
         self.entries = None
         ui.label("Automate").classes("text-xl font-semibold")
         self.status = ui.column().classes("w-full")
         with ui.column().classes("card gap-2"):
-            ui.label("Tâches").classes("font-semibold")
+            with ui.row().classes("w-full items-center"):
+                ui.label("Tâches").classes("font-semibold")
+                ui.space()
+                ui.link("Changer les fréquences", "/parametres/reglages")
             self.jobs = ui.column().classes("w-full gap-0")
         with ui.column().classes("card gap-2"):
             with ui.row().classes("w-full items-center"):
@@ -44,16 +46,6 @@ class AutomationView:
                 ui.space()
                 self.only_problems = ui.switch("Alertes et erreurs seulement", value=True, on_change=self.show_journal)
             self.journal = ui.column().classes("w-full gap-0")
-        with ui.column().classes("card gap-1"):
-            ui.label("Réglages").classes("font-semibold mb-1")
-            for label, value in (
-                ("Prix envoyés à WuBook", f"entre {euros(MIN_PRICE)} et {euros(MAX_PRICE)} (MIN_PRICE et MAX_PRICE)"),
-                ("Concurrents pris en compte dans le calcul", ", ".join(price.SHORT_NAMES) + " (hotels.yml)"),
-                ("Hôtels gérés", ", ".join(read_clients()) + " (clients.yml)"),
-            ):
-                with ui.row().classes("w-full gap-x-3 gap-y-0"):
-                    ui.label(label).classes("muted w-72")
-                    ui.label(value)
         ui.timer(20, self.load)
 
     async def load(self):
@@ -69,15 +61,15 @@ class AutomationView:
         self.show_journal()
 
     def show_jobs(self):
-        states = journal.job_states(self.entries)
+        states, settings = journal.job_states(self.entries), read_settings().model_dump()
         self.jobs.clear()
         with self.jobs:
             for key, title, frequency in JOBS:
                 state = states.get(key, {})
                 with ui.row().classes("w-full items-center gap-x-4 gap-y-1 py-2 border-t border-slate-200"):
                     with ui.column().classes("gap-0 grow basis-72"):
-                        ui.label(title.format(days=self.days))
-                        ui.label(frequency).classes("muted text-xs")
+                        ui.label(title.format_map(settings))
+                        ui.label(frequency.format_map(settings)).classes("muted text-xs")
                     with ui.column().classes("gap-0 basis-72 grow"):
                         if not state:
                             ui.label("Pas encore dans le journal").classes("muted")

@@ -1,7 +1,8 @@
 """Ce que l'interface affiche et enregistre, sans rien qui dépende de NiceGUI.
 
 Les prix et les règles viennent du Google Sheet, les relevés passés de history, l'état de
-l'automate de journal. L'interface n'écrit que les colonnes maj et Evenement, et la case update_go.
+l'automate de journal. Dans le Sheet, l'interface n'écrit que les colonnes maj et Evenement, et la
+case update_go. Les hôtels et les réglages, dans la base, sont dans settings.
 """
 import json
 import re
@@ -15,7 +16,8 @@ from loguru import logger
 
 from .. import history, journal, price
 from ..adapters import sheets
-from ..limits import MAX_PRICE, MIN_PRICE, outliers
+from ..database import followed, read_settings
+from ..limits import outliers, price_bounds
 from .formats import FULL_MONTHS, NBSP, ago, cents, euros, number
 
 CACHE_SECONDS = 60  # une lecture du Sheet coûte 3 des 60 requêtes par minute permises par Google
@@ -111,8 +113,9 @@ def rule_cell(kind, value=None):
             raise ValueError("Au moins deux prix, par exemple 250 et 500")
     else:
         prices = [value]
-    if any(p is None or not MIN_PRICE <= p <= MAX_PRICE for p in prices):
-        raise ValueError(f"Prix attendu entre {number(MIN_PRICE)} et {euros(MAX_PRICE)}")
+    lowest, highest = price_bounds()
+    if any(p is None or not lowest <= p <= highest for p in prices):
+        raise ValueError(f"Prix attendu entre {number(lowest)} et {euros(highest)}")
     return json.dumps([int(p) if p == int(p) else p for p in prices])
 
 
@@ -125,9 +128,10 @@ class Sheet:
         self.read_at = datetime.now()
         self.today = pd.Timestamp.now().normalize()
         self.df = df
+        self.lowest, self.highest = price_bounds()
         self.market = price.prix_concurrents(df)  # ce que voit le calcul des prix
-        others = df.drop(columns=list(OWN_COLUMNS), errors="ignore").apply(pd.to_numeric, errors="coerce")
-        self.competitors = others.dropna(axis=1, how="all")  # une colonne de notes n'est pas un hôtel
+        hotels = followed()
+        self.competitors = df[[column for column in df if column in hotels]].apply(pd.to_numeric, errors="coerce")
         self.used = [hotel for hotel in self.competitors if hotel in self.market]
         self.ignored = outliers(self.competitors[self.used])
         self.nights = self._nights()
@@ -139,7 +143,7 @@ class Sheet:
         texts = df.reindex(columns=["Evenement", "maj"])
         nights = pd.DataFrame({
             "sheet_price": numbers["Aroma"],
-            "price": numbers["Aroma"].clip(MIN_PRICE, MAX_PRICE),  # ce que reçoit WuBook
+            "price": numbers["Aroma"].clip(self.lowest, self.highest),  # ce que reçoit WuBook
             "free": numbers["Libre"],
             "rooms": numbers["Dispo"],
             "median": prices.median(axis=1),
@@ -158,15 +162,15 @@ class Sheet:
         nights["pace"] = [
             None if pd.isna(gap) else status for status, *_, gap in booking
         ]
-        nights["problems"] = [_problems(night) for night in nights.itertuples()]
+        nights["problems"] = [_problems(night, self.highest) for night in nights.itertuples()]
         return nights
 
     def price_with_rule(self, night, maj):
         """Prix que WuBook recevra pour cette nuit avec cette règle. None : prix laissé tel quel."""
         row = self.nights.loc[night]
         gap = price.calcul_ecart((night - self.today).days, row["free"], row["rooms"])
-        value = price.prix_selon_maj(maj, gap, self.market.loc[night].tolist())
-        return None if pd.isna(value) else round(min(max(value, MIN_PRICE), MAX_PRICE), 2)
+        value = price.prix_selon_maj(maj, gap, self.market.loc[night].tolist(), self.lowest)
+        return None if pd.isna(value) else round(min(max(value, self.lowest), self.highest), 2)
 
     def night_prices(self, night, readings):
         """Prix de chaque concurrent pour une nuit, du moins cher au plus cher."""
@@ -186,7 +190,7 @@ class Sheet:
         return sorted(lines, key=lambda line: (line["price"] is None, line["price"] or 0))
 
 
-def _problems(night):
+def _problems(night, highest):
     """Ce qui mérite un coup d'œil sur une nuit de Sheet.nights."""
     kind, value = parse_rule(night.rule)
     found = []
@@ -196,8 +200,8 @@ def _problems(night):
         found.append("Chambres libres inconnues : le prix ne bouge plus")
     if pd.isna(night.price):
         found.append("Aucun prix")
-    elif night.sheet_price > MAX_PRICE:
-        found.append(f"{euros(night.sheet_price)} dans le Sheet, ramenés à {euros(MAX_PRICE)} pour WuBook")
+    elif night.sheet_price > highest:
+        found.append(f"{euros(night.sheet_price)} dans le Sheet, ramenés à {euros(highest)} pour WuBook")
     elif kind in ("follow", "percent"):
         # L'écart voulu par la règle ne compte pas.
         ratio = night.price / (1 + (value or 0) / 100) / night.median
@@ -239,7 +243,7 @@ def save_nights(sheet_key, nights, **columns):
 
 # --- État de l'automate ---
 
-SILENCE = timedelta(minutes=30)  # les tâches se suivent toutes les 10 minutes
+SILENCE = timedelta(minutes=30)  # sans réponse au-delà, avec des tâches toutes les 10 minutes
 
 
 def current_status(sheet_key):
@@ -249,6 +253,11 @@ def current_status(sheet_key):
 def automation_status(entries, sheet=None, now=None):
     """(niveau, titre, détail). Niveaux : ok, warning, error, unknown."""
     now = now or datetime.now()
+    settings = read_settings()
+    # Trois tours manqués, en suivant la tâche la plus fréquente, puis le calcul des prix.
+    often = min(settings.minutes_calcul, settings.minutes_releve, settings.minutes_prix_manquant)
+    silence = max(SILENCE, timedelta(minutes=3 * often))
+    late = max(2 * SILENCE, timedelta(minutes=3 * settings.minutes_calcul))
     if not entries:
         # Sans journal, il reste un indice : les nuits passées sont retirées chaque jour à 0 h 05.
         first = sheet.df.index.min() if sheet and len(sheet.df) else None
@@ -256,7 +265,7 @@ def automation_status(entries, sheet=None, now=None):
             return "error", f"Automate arrêté depuis le {first:%d/%m/%Y}", "Les nuits passées sont encore dans le Sheet."
         return "unknown", "État de l'automate inconnu", "Aucun journal pour l'instant."
     last = entries[-1]["time"]
-    if now - last > SILENCE:
+    if now - last > silence:
         return "error", f"Automate arrêté depuis le {last:%d/%m/%Y à %H:%M}", "Les prix ne partent plus vers WuBook."
     sending = journal.job_states(entries).get("yield_revenue")
     if sending is None:
@@ -264,7 +273,7 @@ def automation_status(entries, sheet=None, now=None):
     if not sending["ok"]:
         return "error", "Les prix ne partent plus vers WuBook", sending["reason"]
     done = sending["done"]
-    return "ok" if now - done < 2 * SILENCE else "warning", f"Prix envoyés à WuBook {ago(done, now)}", ""
+    return "ok" if now - done < late else "warning", f"Prix envoyés à WuBook {ago(done, now)}", ""
 
 
 def update_answer(entries, asked, now=None):

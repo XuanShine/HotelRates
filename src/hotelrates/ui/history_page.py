@@ -4,7 +4,8 @@ from datetime import datetime
 import pandas as pd
 from nicegui import run, ui
 
-from .. import history, price
+from .. import history
+from ..database import competitors
 from ..limits import MAX_COMPETITOR_PRICE
 from . import charts, data, theme
 from .formats import NBSP, cents, euros, full_day, number, short_day
@@ -39,8 +40,8 @@ class HistoryView:
     def __init__(self, name, recorded):
         self.name, self.recorded = name, recorded
         self.periods = data.periods(recorded["first"], recorded["last"])
-        # Même ordre que dans hotels.yml, puis les hôtels hors calcul.
-        hotels = sorted(recorded["hotels"], key=[*price.SHORT_NAMES, *recorded["hotels"]].index)
+        # Les concurrents d'abord, puis les hôtels hors calcul.
+        hotels = sorted(recorded["hotels"], key=[*competitors(), *recorded["hotels"]].index)
         with ui.row().classes("w-full items-center gap-x-4 gap-y-2"):
             ui.label("Historique des prix").classes("text-xl font-semibold")
             ui.label(f"{number(recorded['count'])} prix de concurrents depuis le {recorded['since']:%d/%m/%Y}, "

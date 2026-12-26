@@ -11,7 +11,7 @@ sys.path[:0] = [str(Path(__file__).resolve().parents[1] / "src"), str(Path(__fil
 
 from loguru import logger
 
-from fakes import FakeWorksheet, data_folder, night, use_worksheets
+from fakes import FakeWorksheet, data_folder, night, use_hotels, use_worksheets
 from hotelrates import journal, scheduler, veille_competitive
 from hotelrates.wubook_api import WubookError
 
@@ -37,8 +37,7 @@ class JournalTests(unittest.TestCase):
 
     def test_success_and_failure_of_a_job(self):
         sheet = FakeWorksheet("Feuille1", [["  ", "maj", "LaPoste"], [night(0), "", 70]])
-        hotels = FakeWorksheet("configHotelsConcurrents", [["nom", "clé"], ["LaPoste", "g1-d1"]])
-        with self.scheduler_logs(), use_worksheets(sheet, hotels):
+        with self.scheduler_logs(), use_worksheets(sheet), use_hotels(LaPoste="g1-d1"):
             with patch.object(veille_competitive, "fetch_price", return_value=(75, "xotelo")):
                 scheduler.schedule_find_price_today("key")
             with patch.object(veille_competitive, "fetch_price", side_effect=WubookError("page introuvable")):

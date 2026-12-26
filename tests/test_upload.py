@@ -41,7 +41,7 @@ class UploadTests(unittest.TestCase):
         with captured_logs() as logs:
             upload_prices_df(feuille2({0: 3245, 1: 12, 2: 80}))
         self.assertEqual(self.in_wubook(), {night(0): 600, night(1): 45, night(2): 80})
-        self.assertTrue(any("MAX_PRICE" in line and night(0) in line for line in logs))
+        self.assertTrue(any("maximum (600 €)" in line and night(0) in line for line in logs))
 
     def test_only_changes_are_sent(self):
         year = {offset: 80 + offset % 7 for offset in range(330)}

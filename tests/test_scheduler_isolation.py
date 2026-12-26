@@ -17,8 +17,8 @@ import requests
 import schedule
 from loguru import logger
 
-from fakes import FakeWorksheet, FakeWubook, captured_logs, data_folder, night, use_worksheets
-from hotelrates import history, price, scheduler, wubook_api
+from fakes import COMPETITORS, FakeWorksheet, FakeWubook, captured_logs, data_folder, night, use_worksheets
+from hotelrates import history, scheduler, wubook_api
 from hotelrates.adapters import sheets
 
 
@@ -100,7 +100,7 @@ class Feuille2(FakeWorksheet):
 
 class YieldRevenueTests(unittest.TestCase):
     def setUp(self):
-        header = ["  ", "maj", "Dispo", "Libre", "Aroma", "ecart_TO", *price.SHORT_NAMES]
+        header = ["  ", "maj", "Dispo", "Libre", "Aroma", "ecart_TO", *COMPETITORS]
         competitors = [60, 70, 80, 90, 100, 110, 120]
         self.feuille1 = FakeWorksheet("Feuille1", [
             header,

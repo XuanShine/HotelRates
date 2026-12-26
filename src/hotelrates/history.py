@@ -12,8 +12,8 @@ from datetime import datetime
 import pandas as pd
 from loguru import logger
 
-from .limits import MAX_PRICE, MIN_PRICE, outliers
-from .paths import data_dir
+from .limits import outliers, price_bounds
+from .paths import db_path
 
 SCHEMA = """
 BEGIN;
@@ -38,10 +38,6 @@ CREATE TABLE IF NOT EXISTS mes_prix (
 CREATE INDEX IF NOT EXISTS mes_prix_par_nuit ON mes_prix (nuit, hotel, releve_le);
 COMMIT;
 """
-
-
-def db_path():
-    return data_dir() / "hotelrates.db"
 
 
 def _now():
@@ -87,7 +83,7 @@ def _competitor_rows(df, hotels, read_at):
 def _my_rows(hotel, df, read_at):
     """Mon prix, les chambres, la règle et l'événement de chaque nuit d'un onglet du Sheet."""
     numbers = df[["Aroma", "Libre", "Dispo"]].apply(pd.to_numeric, errors="coerce")
-    numbers["Aroma"] = numbers["Aroma"].clip(MIN_PRICE, MAX_PRICE).round(2)
+    numbers["Aroma"] = numbers["Aroma"].clip(*price_bounds()).round(2)
     texts = df.reindex(columns=["maj", "Evenement"])
     rows = []
     for night in df.index:

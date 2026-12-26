@@ -3,6 +3,7 @@ import pandas as pd
 from nicegui import run, ui
 
 from .. import history
+from ..database import read_settings
 from . import charts, data, theme
 from .formats import MISSING, NBSP, euros, full_day, number, percent, plural, short_day
 from .history_page import evolution_chart
@@ -250,7 +251,7 @@ def _reading(line):
     if line["ignored"]:
         parts.append("ignoré, montant aberrant")
     elif not line["used"]:
-        parts.append("hors calcul, absent de hotels.yml")
+        parts.append("seulement suivi, hors calcul")
     return " · ".join(parts)
 
 
@@ -336,7 +337,7 @@ class RuleEditor:
         ui.notify(
             f"Règle enregistrée pour {plural(len(nights), 'nuit')}. "
             + ("Le prix changera quand l'automate refonctionnera." if stopped
-               else "Le prix part vers WuBook au prochain calcul, dans les 10 minutes."),
+               else f"Le prix part vers WuBook au prochain calcul, dans les {read_settings().minutes_calcul} minutes."),
             type="warning" if stopped else "positive", multi_line=True,
         )
         self.parent.dialog.close()

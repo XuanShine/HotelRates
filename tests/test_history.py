@@ -11,7 +11,7 @@ import pandas as pd
 
 sys.path[:0] = [str(Path(__file__).resolve().parents[1] / "src"), str(Path(__file__).parent)]
 
-from fakes import FakeWorksheet, captured_logs, data_folder, night, use_worksheets
+from fakes import FakeWorksheet, captured_logs, data_folder, night, use_hotels, use_worksheets
 from hotelrates import history, scheduler, veille_competitive
 
 TODAY = pd.Timestamp.now().normalize()
@@ -118,10 +118,8 @@ class RecordingTests(unittest.TestCase):
             [night(-1), "", 60, 70, 80, ""],
             [night(0), "", 70, 4545, 90, ""],
         ])
-        self.hotels = FakeWorksheet("configHotelsConcurrents", [
-            ["nom", "clé"], ["LaPoste", "g1-d1"], ["IbisCannes", "g1-d2"], ["IbisMouans", "g1-d3"], ["Casabella", "g1-d4"],
-        ])
-        self.enterContext(use_worksheets(self.feuille1, self.hotels))
+        self.enterContext(use_hotels(LaPoste="g1-d1", IbisCannes="g1-d2", IbisMouans="g1-d3", Casabella="g1-d4"))
+        self.enterContext(use_worksheets(self.feuille1))
 
     def test_the_sheet_fills_what_the_history_lacks(self):
         history.save_competitor_price(day(0), "LaPoste", 75, "xotelo")  # the first start could not read the Sheet
@@ -140,7 +138,7 @@ class RecordingTests(unittest.TestCase):
             [night(0), "", "", 32, 30, 3000, 65, 4545],
         ])
         copies = {"Copie": date(2026, 5, 16)}
-        with use_worksheets(self.feuille1, self.hotels, copy):
+        with use_worksheets(self.feuille1, copy):
             scheduler.start_history("key", copies)
         scheduler.start_history("key", copies)  # the tab can be deleted afterwards
 

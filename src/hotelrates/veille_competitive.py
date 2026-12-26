@@ -5,14 +5,13 @@
 # TODO : re-vérifier les prix avec un algo et un scraping xotelo avancée (sur plusiers jours)
 # TODO : scraper avec booking, expedia, sur le site de l’hôtel, trivago, tripadvisor
 
-import yaml
 import pandas as pd
 import numpy as np
 from random import choice
 from . import history
 from .adapters import sheets as ss
+from .database import direct_scraper, followed
 from .limits import MAX_COMPETITOR_PRICE, outliers
-from .paths import REPO_ROOT
 from .scraper import xotelo
 import importlib
 from datetime import date, datetime, timedelta
@@ -24,30 +23,6 @@ from loguru import logger
 
 # Get the folder where this script is located
 base_dir = os.path.dirname(os.path.abspath(__file__))
-
-
-def _load_direct_scrapers():
-    """Map short name and TripAdvisor id -> scraper module name from hotels.yml `direct`."""
-    by_short = {}
-    by_trip = {}
-    path = os.path.join(REPO_ROOT, "hotels.yml")
-    with open(path, "r") as f_in:
-        hotels = yaml.safe_load(f_in) or {}
-    for data in hotels.values():
-        if not isinstance(data, dict):
-            continue
-        direct = data.get("direct")
-        if not direct:
-            continue
-        module_name = os.path.splitext(os.path.basename(str(direct)))[0]
-        if data.get("short"):
-            by_short[data["short"]] = module_name
-        if data.get("id_tripadvisor"):
-            by_trip[str(data["id_tripadvisor"])] = module_name
-    return by_short, by_trip
-
-
-DIRECT_BY_SHORT, DIRECT_BY_TRIP = _load_direct_scrapers()
 
 
 def _direct_price(module_name, night):
@@ -133,8 +108,14 @@ def _trip_price(hotel, night) -> int:
 
 
 def fetch_price(hotel, tr_key, night):
-    """(prix, source) : site direct, puis Xotelo, puis Agoda, puis Trip.com. (0, None) sans prix."""
-    module_name = DIRECT_BY_SHORT.get(hotel) or DIRECT_BY_TRIP.get(str(tr_key))
+    """(prix, source) : site direct, puis Xotelo, puis Agoda, puis Trip.com. (0, None) sans prix.
+
+    Agoda et Trip.com ne servent qu'aux hôtels de SHEET_HOTELS, qui dit comment les reconnaître dans une
+    liste de résultats : un hôtel ajouté depuis l'interface pourrait y être pris pour un autre.
+    """
+    from .scraper.scrape_agoda_grasse import SHEET_HOTELS
+
+    module_name = direct_scraper(hotel)
     if module_name:
         price = _direct_price(module_name, night)
         if price > 0:
@@ -146,6 +127,9 @@ def fetch_price(hotel, tr_key, night):
     if price > 0:
         logger.debug(f"{hotel} via xotelo: {price}")
         return price, "xotelo"
+    if hotel not in SHEET_HOTELS:
+        logger.info(f"{hotel}: xotelo sans prix")
+        return 0, None
     logger.info(f"{hotel}: xotelo sans prix, fallback scrape_agoda_grasse")
 
     price = _agoda_price(hotel, night)
@@ -162,21 +146,19 @@ def fetch_price(hotel, tr_key, night):
 
 
 def load_df_and_concurrents(key:str) -> tuple[object, dict]:
-    """Load the google sheet, worksheet Feuille1 and configHotelsConcurrents
-    The dataframe will be fill with news hotels in configHotelsConcurrents.
+    """Load the google sheet, worksheet Feuille1, and the followed hotels of the database.
+    A followed hotel without a column gets one, in the dataframe and in the Sheet.
 
     Args:
         key (str): key of the google sheet
 
     Returns:
         tuple[object, dict]: - Dataframe of the Feuille1
-                             - dict {<key>: <name>} of the name of hotel concurrents in configHotelsConcurrents
+                             - dict {<column>: <TripAdvisor id>} of the followed hotels
     """
     df = ss.load_df(key)
-    # On remplit le tableau avec les hotels qui sont présents dans le worksheet configHotelsConcurrents
-    data = ss.open_worksheet(key, "configHotelsConcurrents").get_all_values()
-    trip_key = {row[0]: row[1] for row in data[1:] if row[0].strip() and row[1].strip()}
-    
+    trip_key = followed()
+
     for hotel in trip_key.keys():
         if hotel not in df.columns:
             df[hotel] = np.nan

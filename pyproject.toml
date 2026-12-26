@@ -25,7 +25,8 @@ dependencies = [
   "python-dotenv",
   "beautifulsoup4",
   "playwright>=1.45",
-  "nicegui>=4.2"
+  "nicegui>=4.2",
+  "sqlmodel"
 ]
 
 [project.scripts]

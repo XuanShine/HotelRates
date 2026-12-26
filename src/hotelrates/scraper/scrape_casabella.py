@@ -12,7 +12,7 @@ Usage en ligne de commande:
     python scrape_casabella.py --checkin 2026-08-15
     python scrape_casabella.py --checkin 2026-08-15 --checkout 2026-08-17 --adults 2
 
-Usage en tant que module (veille_competitive, hotels.yml direct: scrape_casabella.py):
+Usage en tant que module (veille_competitive, champ `direct` de l'hôtel : scrape_casabella):
     from hotelrates.scraper.scrape_casabella import cost
     price = cost("2026-08-15")  # int EUR, 0 si indisponible ou erreur
 """
@@ -139,8 +139,8 @@ def get_room_price(
 def cost(night: DateLike, adults: int = 2) -> int:
     """Prix minimum d'une nuit, même contrat que xotelo.cost (0 = pas de prix).
 
-    Appelé par veille_competitive quand hotels.yml contient
-    direct: scrape_casabella.py pour cet hôtel.
+    Appelé par veille_competitive quand le champ `direct` de l'hôtel
+    vaut scrape_casabella.
     """
     try:
         price = get_room_price(night, adults=adults)

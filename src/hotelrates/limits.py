@@ -1,20 +1,19 @@
 """Garde-fous sur les prix, en euros."""
-import os
-
 import pandas as pd
-from dotenv import load_dotenv
 
-load_dotenv()
-
-# Bornes du prix de vente : ce qui part vers WuBook est toujours dans cet intervalle.
-MIN_PRICE = float(os.getenv("MIN_PRICE", "45"))
-MAX_PRICE = float(os.getenv("MAX_PRICE", "600"))
+from .database import read_settings
 
 # Un prix concurrent est pris pour une erreur de la source au-dessus de ce montant, ou s'il est
 # N fois plus haut ou plus bas que la médiane de la nuit. Les relevés réels de décembre 2026
 # vont de 0,5 à 3,4 fois la médiane.
 MAX_COMPETITOR_PRICE = 1000
 OUTLIER_RATIO = 5
+
+
+def price_bounds():
+    """(minimum, maximum) du prix de vente : ce qui part vers WuBook est toujours entre les deux."""
+    settings = read_settings()
+    return settings.prix_min, settings.prix_max
 
 
 def outliers(prices):

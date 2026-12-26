@@ -20,6 +20,11 @@ LEVELS = {
     "unknown": ("#eef1f5", "#5b6b82", "help"),
 }
 PAGES = {"/": ("Prix", "sell"), "/historique": ("Historique", "show_chart"), "/automate": ("Automate", "smart_toy")}
+SETTINGS_PAGES = {
+    "/parametres/hotel": ("Mon hôtel", "hotel"),
+    "/parametres/hotels": ("Liste des hôtels", "format_list_bulleted"),
+    "/parametres/reglages": ("Autres paramètres", "tune"),
+}
 
 # Rien ne vient d'un autre site : l'interface marche sans accès à Internet.
 CSS = """
@@ -40,6 +45,8 @@ body { font-family: "Inter", "Segoe UI", system-ui, sans-serif; font-size: 14px;
 .reading.up { background: #e6f2eb; color: #276749; padding-left: 0; }
 .reading.down { background: #fbe9e9; color: #c53030; padding-left: 0; }
 @media (max-width: 639px) {
+  nav .nav { padding: 6px 8px; }
+  nav .nav .q-icon { display: none; }
   .q-table--dense .q-table th, .q-table--dense .q-table td { padding: 4px 6px; }
   .q-table th:not(.sorted) .q-table__sort-icon { display: none; }
 }
@@ -105,7 +112,7 @@ def frame(path):
         app.storage.user.clear()
         ui.navigate.to("/login")
 
-    ui.page_title(f"{PAGES[path][0]} · HotelRates")
+    ui.page_title(f"{(PAGES | SETTINGS_PAGES)[path][0]} · HotelRates")
     with ui.header().classes("bg-white text-slate-800 border-b border-slate-200 items-center px-4 py-2 gap-x-4 gap-y-1"):
         with ui.row().classes("items-center gap-2 no-wrap"):
             ui.label("HotelRates").classes("text-base font-bold text-primary")
@@ -114,16 +121,25 @@ def frame(path):
             else:
                 ui.label(name).classes("muted")
         with ui.element("nav").classes("flex gap-1 max-lg:order-2 max-lg:w-full"):
-            for target, (label, icon) in PAGES.items():
-                with ui.link(target=target).classes("nav" + (" active" if target == path else "")):
-                    ui.icon(icon, size="18px")
-                    ui.label(label)
+            _links(PAGES, path)
+            with ui.element("button").classes("nav" + (" active" if path in SETTINGS_PAGES else "")).props("aria-haspopup=menu"):
+                ui.icon("settings", size="18px")
+                ui.label("Paramètres")
+                with ui.menu().props("auto-close"), ui.column().classes("p-1 gap-0.5 items-stretch"):
+                    _links(SETTINGS_PAGES, path)
         ui.space()
         Automation(sheet_key)
         with ui.button(icon="logout", on_click=leave).props("flat round dense color=info aria-label=Déconnexion"):
             ui.tooltip("Déconnexion")
     with ui.column().classes("w-full max-w-[1200px] mx-auto gap-4"):
         yield name, sheet_key
+
+
+def _links(pages, current):
+    for target, (label, icon) in pages.items():
+        with ui.link(target=target).classes("nav" + (" active" if target == current else "")):
+            ui.icon(icon, size="18px")
+            ui.label(label)
 
 
 class Automation:

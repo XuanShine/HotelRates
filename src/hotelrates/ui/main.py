@@ -12,7 +12,7 @@ os.environ.setdefault("NICEGUI_STORAGE_PATH", _sessions.name)  # lu à l'import 
 
 from nicegui import app, ui
 
-from . import auth, automation_page, history_page, prices_page, theme
+from . import auth, automation_page, history_page, prices_page, settings_page, theme
 
 
 def main():
@@ -24,6 +24,9 @@ def main():
     ui.page("/")(prices_page.page)
     ui.page("/historique")(history_page.page)
     ui.page("/automate")(automation_page.page)
+    ui.page("/parametres/hotel")(settings_page.my_hotel_page)
+    ui.page("/parametres/hotels")(settings_page.hotels_page)
+    ui.page("/parametres/reglages")(settings_page.other_settings_page)
     ui.run(
         host=os.getenv("UI_HOST", "127.0.0.1"),
         port=int(os.getenv("UI_PORT", "8080")),

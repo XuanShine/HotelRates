@@ -2,8 +2,8 @@
 
 HotelRates relève les prix des hôtels concurrents, calcule le prix de chaque nuit selon le remplissage, et l'envoie à WuBook.
 
-- **L'automate** (`run.py`) travaille seul : relevés, calcul et envoi, toutes les 10 minutes.
-- **L'interface** (`run_ui.py`) montre les prix, leur historique et l'état de l'automate. Elle sert aussi à choisir la règle d'une nuit.
+- **L'automate** (`run.py`) travaille seul : relevés, calcul et envoi, toutes les 10 minutes par défaut.
+- **L'interface** (`run_ui.py`) montre les prix, leur historique et l'état de l'automate. Elle sert aussi à choisir la règle d'une nuit, les hôtels suivis et les réglages de l'automate.
 
 ## Démarrer avec Docker
 
@@ -37,6 +37,8 @@ Par défaut, seule la machine qui l'héberge y a accès. Pour l'ouvrir d'ailleur
 |---|---|
 | Nuits, règles, événements, dernier prix de chaque concurrent | Google Sheet, modifiable à la main |
 | Tous les prix relevés et tous mes prix, pour comparer les années | `data/hotelrates.db` (SQLite) |
+| Hôtels : le mien, les concurrents, ceux seulement suivis | table `hotel` de la même base |
+| Réglages de l'automate | table `reglages` de la même base |
 | Journal de l'automate | `data/automate.log` |
 
 **Sauvegarder `data/`** : une nuit passée disparaît du Sheet, l'historique est sa seule trace. La page Historique permet aussi de télécharger la base ou un fichier CSV (bouton « Exporter »).
@@ -54,6 +56,33 @@ Une copie de Feuille1 gardée dans un autre onglet peut servir de point de compa
 
 L'automate la reprend à son prochain démarrage, une seule fois : l'onglet peut ensuite être supprimé.
 
+## Paramètres
+
+Le menu « Paramètres » de l'interface a trois pages. L'automate en tient compte sans redémarrage.
+
+- **Mon hôtel** : nom, étoiles, chambres, notes Booking et Google. Pour information : ces champs ne changent pas mes prix.
+- **Liste des hôtels** : ajouter, modifier ou retirer un hôtel. Les prix d'un concurrent comptent dans le calcul des miens ; ceux des autres, comme Esprit d'Azur, sont seulement relevés. Un hôtel ajouté reçoit sa colonne dans le Sheet au relevé suivant. Un hôtel retiré garde son historique et sa colonne.
+- **Autres paramètres** : nombre de nuits suivies, fréquence des relevés et du calcul, heure du relevé de ce soir, prix minimum et maximum.
+
+L'automate remplit la base à son premier démarrage, avec les valeurs de `src/hotelrates/database.py`. Ensuite, la base fait foi : `hotels.yml` n'existe plus et l'onglet `configHotelsConcurrents` du Sheet n'est plus lu.
+
+### Modifier la base en Python
+
+Les champs sont décrits dans `src/hotelrates/models.py` (SQLModel). L'un d'eux n'est pas dans l'interface : `direct`, le module de `scraper/` qui lit le site d'un hôtel. Dans le conteneur :
+
+```
+docker compose exec hotelrates python
+```
+
+```python
+from hotelrates.database import Hotel, open_session
+
+with open_session() as session:
+    session.get(Hotel, "casabella").direct = "scrape_casabella"
+```
+
+Tout est enregistré à la fin du bloc `with`, ou rien en cas d'erreur.
+
 ## Règle d'une nuit
 
 L'interface remplit la colonne `maj` du Sheet. On peut aussi l'écrire à la main :
@@ -66,12 +95,11 @@ L'interface remplit la colonne `maj` du Sheet. On peut aussi l'écrire à la mai
 | `[95]` | prix fixe |
 | `non` | garde le prix actuel |
 
-## Réglages
+## Fichiers de configuration
 
 | Fichier | Contenu |
 |---|---|
-| `clients.yml` | hôtels gérés. `days` : nombre de jours à venir dont les prix sont relevés en continu. `copies` : anciennes copies du Sheet à reprendre dans l'historique |
-| `hotels.yml` | concurrents pris en compte dans le calcul |
+| `clients.yml` | hôtels gérés et leur Sheet. `copies` : anciennes copies du Sheet à reprendre dans l'historique |
 | `.env` | identifiants et options ci-dessous |
 
 | Option de `.env` | Effet | Par défaut |
@@ -80,7 +108,7 @@ L'interface remplit la colonne `maj` du Sheet. On peut aussi l'écrire à la mai
 | `WUBOOK_LCODE` | numéro de l'hôtel dans WuBook | |
 | `UI_PASSWORD` | mot de passe de l'interface, fermée sans lui | |
 | `UI_HOST`, `UI_PORT` | adresse et port de l'interface | `127.0.0.1`, `8080` |
-| `MIN_PRICE`, `MAX_PRICE` | bornes des prix envoyés à WuBook, en euros | `45`, `600` |
+| `MIN_PRICE`, `MAX_PRICE` | prix minimum et maximum d'une base neuve ; ensuite, ils se changent dans « Autres paramètres » | `45`, `600` |
 | `MAX_JOB_SECONDS` | durée au-delà de laquelle une tâche bloquée fait redémarrer l'automate | `3600` |
 
 ## Développement
@@ -95,4 +123,4 @@ python -m venv .venv
 
 Les tests utilisent un faux Sheet et un faux WuBook.
 
-**`run.py` et `run_ui.py` utilisent les vrais.** Avec le fichier `.env` de l'hôtel, `run.py` modifie le Google Sheet et envoie des prix à WuBook ; l'interface modifie le Sheet quand on enregistre une règle ou qu'on demande une mise à jour.
+**`run.py` et `run_ui.py` utilisent les vrais.** Avec le fichier `.env` de l'hôtel, `run.py` modifie le Google Sheet et envoie des prix à WuBook ; l'interface modifie le Sheet quand on enregistre une règle ou qu'on demande une mise à jour. Un paramètre changé dans l'interface agit sur l'automate qui partage le même dossier `data/`.

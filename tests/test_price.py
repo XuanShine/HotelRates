@@ -8,7 +8,7 @@ import pandas as pd
 
 sys.path[:0] = [str(Path(__file__).resolve().parents[1] / "src"), str(Path(__file__).parent)]
 
-from fakes import captured_logs
+from fakes import COMPETITORS, captured_logs
 from hotelrates import price
 
 PREVIOUS = 77.0
@@ -22,7 +22,7 @@ def feuille1(nights=4):
     df["maj"] = pd.Series(dtype=object)
     df["Dispo"] = df["Libre"] = 32.0
     df["Aroma"] = PREVIOUS
-    for rank, hotel in enumerate(price.SHORT_NAMES):
+    for rank, hotel in enumerate(COMPETITORS):
         df[hotel] = 60 + 10 * rank
     return df
 
@@ -50,14 +50,14 @@ class CompetitorTests(unittest.TestCase):
 
     def test_missing_column_or_blank_cells(self):
         df = feuille1()
-        df.loc[df.index[1:], price.SHORT_NAMES] = np.nan
+        df.loc[df.index[1:], COMPETITORS] = np.nan
         self.assertEqual(prices(df), [EXPECTED] * 4)
         df = feuille1().drop(columns="LaPoste")  # 70 to 120 €: 6 prices
         self.assertEqual(prices(df), [88.75] * 4)
 
     def test_no_competitor_price_keeps_the_previous_price(self):
         df = feuille1()
-        df[price.SHORT_NAMES] = np.nan
+        df[COMPETITORS] = np.nan
         self.assertEqual(prices(df), [PREVIOUS] * 4)
 
 
@@ -96,8 +96,8 @@ class MajTests(unittest.TestCase):
             self.assertEqual(len(logs), 1, maj)
 
     def test_price_stays_between_the_limits(self):
-        self.assertEqual(self.price_for("[900, 950]"), price.MAX_PRICE)
-        self.assertEqual(self.price_for("[10, 20]"), price.MIN_PRICE)
+        self.assertEqual(self.price_for("[900, 950]"), 600)
+        self.assertEqual(self.price_for("[10, 20]"), 45)
 
 
 if __name__ == "__main__":

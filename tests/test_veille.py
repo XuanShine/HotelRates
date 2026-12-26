@@ -8,7 +8,7 @@ import httpx
 
 sys.path[:0] = [str(Path(__file__).resolve().parents[1] / "src"), str(Path(__file__).parent)]
 
-from fakes import FakeWorksheet, night, use_worksheets
+from fakes import FakeWorksheet, night, use_hotels, use_worksheets
 from hotelrates import scheduler, veille_competitive
 from hotelrates.scraper import xotelo
 from hotelrates.scraper.scrape_trip_grasse import parse_euros
@@ -24,8 +24,8 @@ class SheetTests(unittest.TestCase):
             [night(0), "", 70, 80, 90],
             [night(1), "", 71, 81, 91],
         ])
-        hotels = FakeWorksheet("configHotelsConcurrents", [["nom", "clé"], *HOTELS.items(), ["", ""]])
-        self.enterContext(use_worksheets(self.feuille1, hotels))
+        self.enterContext(use_hotels(**HOTELS))
+        self.enterContext(use_worksheets(self.feuille1))
         self.before = [list(row) for row in self.feuille1.grid]
 
     def fetch(self, price):
@@ -63,9 +63,7 @@ class SheetTests(unittest.TestCase):
         fetch.assert_not_called()
 
     def test_a_new_hotel_gets_its_column(self):
-        with patch.dict(HOTELS, Casabella="g1-d4"):
-            self.setUp()
-        with self.fetch(99):
+        with use_hotels(**HOTELS, Casabella="g1-d4"), self.fetch(99):
             scheduler.schedule_find_price_today("key")
         self.assertEqual(self.feuille1.column("Casabella")[night(0)], 99)
 

@@ -1,7 +1,6 @@
 Aroma: 
     key: 10vet57RQGSTB2SLOLhwJPehER9nU6gixURsYHv6NULU
     veille: True
-    days: 90
     calcul: True
     channelManager: True
     dispo: True

@@ -14,15 +14,15 @@ import pandas as pd
 ROOT = Path(__file__).resolve().parents[1]
 sys.path[:0] = [str(ROOT / "src"), str(Path(__file__).parent)]
 
-from fakes import FakeWorksheet, data_folder, night, use_worksheets  # before nicegui: it sets its folder
+from fakes import COMPETITORS, FakeWorksheet, data_folder, night, use_worksheets  # before nicegui: it sets its folder
 
 from nicegui import ui
 from nicegui.testing.user_simulation import user_simulation
 
-from hotelrates import history, price
+from hotelrates import database, history
 from hotelrates.adapters import sheets
 from hotelrates.paths import data_dir
-from hotelrates.ui import data, theme
+from hotelrates.ui import data, settings, theme
 from hotelrates.ui.formats import NBSP, full_day
 
 PASSWORD = "un mot de passe d'essai"
@@ -53,7 +53,7 @@ class PagesTests(unittest.IsolatedAsyncioTestCase):
         # NiceGUI only simulates users under pytest, which it recognises by this variable.
         self.enterContext(patch.dict(os.environ, UI_PASSWORD=PASSWORD, PYTEST_CURRENT_TEST=self.id()))
         self.feuille1 = FakeWorksheet("Feuille1", [
-            ["  ", "Evenement", "maj", "Dispo", "Libre", "Aroma", "ecart_TO", *price.SHORT_NAMES],
+            ["  ", "Evenement", "maj", "Dispo", "Libre", "Aroma", "ecart_TO", *COMPETITORS],
             *([night(n), "", "", 32, 20, 80, "", 60, 70, 80, 90, 100, 110, 120] for n in range(3)),
             [night(3), "Festival", "non", 32, 20, 3245, "", 60, 70, 80, 90, 100, 110, 120],
         ])
@@ -84,7 +84,7 @@ class PagesTests(unittest.IsolatedAsyncioTestCase):
             await user.should_not_see("Prix des prochaines nuits")
             user.find("Mot de passe").type("au hasard").trigger("keydown.enter")
             await user.should_see("Mot de passe incorrect", retries=20)
-            for path in ("/", "/historique", "/automate", "/n-importe-quoi"):
+            for path in ("/", "/historique", "/automate", "/parametres/hotel", "/parametres/hotels", "/parametres/reglages", "/n-importe-quoi"):
                 response = await user.http_client.get(path)
                 self.assertEqual((response.status_code, response.headers["location"]), (307, "/login"), path)
 
@@ -217,9 +217,93 @@ class PagesTests(unittest.IsolatedAsyncioTestCase):
             await user.should_see("Les prix ne partent plus vers WuBook", retries=20)
             await user.should_see("Échec : Calculer les prix et les envoyer à WuBook")
             await user.should_see("WubookError: refus de WuBook")
+            await user.should_see("toutes les 10 minutes environ")
+            await user.should_see("chaque jour à 01:10")
             await user.should_not_see("cleanup... DONE")
             user.find("Alertes et erreurs seulement").click()
             await user.should_see("cleanup... DONE")
+
+    async def test_the_settings_menu(self):
+        async with self.user() as user:
+            links, = [menu for menu in user.find(ui.menu).elements]
+            self.assertEqual([link.props["href"] for link in links.descendants() if isinstance(link, ui.link)], list(theme.SETTINGS_PAGES))
+
+    async def test_my_hotel(self):
+        async with self.user() as user:
+            await user.open("/parametres/hotel")
+            await user.should_see("ses prix sont dans la colonne Aroma")
+            user.find("Note Google").clear().type("8")
+            user.find("Enregistrer").click()
+            await until(lambda: user.notify.contains(f"1{NBSP}champ à corriger"))
+            field, = user.find("Note Google").elements
+            self.assertEqual(field.error, "Nombre entre 0 et 5, une décimale au plus")
+            user.find("Note Google").clear().type("3.5")
+            self.assertIsNone(field.error)
+            user.find("Étoiles").click()
+            user.find("3 étoiles").click()
+            user.find("Enregistrer").click()
+            await until(lambda: user.notify.contains("Hôtel enregistré"))
+        mine = database.read_hotels()[0]
+        self.assertEqual((mine.short, mine.etoiles, mine.note_google, mine.chambres), ("Aroma", 3, 3.5, 32))
+
+    def choose(self, user, hotel_id):
+        user.find(ui.table).trigger("rowClick", [{}, {"id": hotel_id}, 0])
+
+    async def test_hotels_are_added_changed_and_removed(self):
+        async with self.user() as user:
+            await user.open("/parametres/hotels")
+            await user.should_see(f"7{NBSP}concurrents sur 8{NBSP}hôtels suivis")
+            self.assertEqual([row["role"][0] for row in self.table(user).rows], ["Mon hôtel", *["Concurrent"] * 7, "Suivi seulement"])
+
+            self.choose(user, "espritdazur")
+            await user.should_see("Colonne EspritDAzur du Sheet", retries=20)
+            user.find("C'est un concurrent").click()
+            user.find("Enregistrer").click()
+            await until(lambda: user.notify.contains("Hotel Esprit d'Azur Nice enregistré"))
+            await user.should_see(f"8{NBSP}concurrents sur 8{NBSP}hôtels suivis")
+            self.assertIn("EspritDAzur", database.competitors())
+
+            user.find("Ajouter un hôtel").click()
+            await user.should_see("Titre de sa colonne dans le Sheet", retries=20)
+            user.find("Nom").type("Hôtel des Mimosas").trigger("blur")
+            user.find("TripAdvisor").type("https://www.tripadvisor.fr/Hotel_Review-g187224-d1-Reviews.html")
+            user.find(marker="save").click()
+            await until(lambda: user.notify.contains("Hôtel ajouté"))
+            added = self.table(user).rows[-1]
+            self.assertEqual((added["name"], added["short"], added["role"][0], added["stars"]), ("Hôtel des Mimosas", "HotelDesMimosas", "Suivi seulement", "–"))
+
+            self.choose(user, "hoteldesmimosas")
+            await user.should_see("Colonne HotelDesMimosas du Sheet", retries=20)
+            for answer, left in (("Annuler", 10), ("Retirer de la liste", 9)):
+                user.find(marker="remove").click()
+                await user.should_see("Retirer Hôtel des Mimosas ?", retries=20)
+                user.find(answer).click()
+                await until(lambda: len(self.table(user).rows) == left)
+                await user.should_not_see("Retirer Hôtel des Mimosas ?", retries=20)
+            self.assertNotIn("HotelDesMimosas", database.followed())
+
+    async def test_other_settings(self):
+        write_journal((1, "INFO", "yield_revenue... DONE"))
+        async with self.user() as user:
+            await user.open("/parametres/reglages")
+            await user.should_see(f"Avec 8{NBSP}hôtels suivis, un même prix est relevé tous les 5{NBSP}jours en moyenne.")
+            user.find("Relever un prix toutes les").clear().type("20")
+            await user.should_see(f"tous les 10{NBSP}jours")
+            user.find("Prix maximum").clear().type("40")
+            user.find("Enregistrer").click()
+            await until(lambda: user.notify.contains(f"1{NBSP}champ à corriger"))
+            self.assertEqual(database.read_settings().minutes_releve, 10)
+            user.find("Prix maximum").clear().type("450")
+            user.find("Enregistrer").click()
+            await until(lambda: user.notify.contains("L'automate les applique dans la minute."))
+        self.assertEqual((database.read_settings().minutes_releve, database.read_settings().prix_max), (20, 450))
+
+    async def test_a_failed_change_is_told(self):
+        async with self.user() as user:
+            await user.open("/parametres/reglages")
+            with patch.object(settings, "save_settings", side_effect=settings.Refused("Essai")):
+                user.find("Enregistrer").click()
+                await until(lambda: user.notify.contains("Non enregistré. Essai."))
 
 
 if __name__ == "__main__":

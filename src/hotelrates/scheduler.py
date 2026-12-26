@@ -15,6 +15,7 @@ from . import history
 from . import journal
 from .adapters import sheets
 from .clients import client_name, read_clients
+from .database import fill_database, read_settings
 
 from loguru import logger
 
@@ -179,22 +180,43 @@ def cleanup(sheet_key):
 
 
 
+# Tâches dont la fréquence se choisit dans l'interface, page Autres paramètres.
+ADJUSTABLE = "adjustable"
+_applied_settings = None
+
+
+@catch_exceptions
+def watch_settings():
+    """Reprogramme les tâches si leurs réglages ont changé dans l'interface."""
+    global _applied_settings
+    settings = read_settings()
+    if settings.model_dump() == _applied_settings:
+        return
+    schedule.clear(ADJUSTABLE)
+    for data_client in read_clients().values():
+        key = data_client["key"]
+        if data_client.get("veille"):
+            shortest, longest = (max(1, round(settings.minutes_prix_manquant * ratio)) for ratio in (0.7, 1.3))
+            schedule.every(shortest).to(longest).minutes.do(schedule_fill_one_missing_price_random, key).tag(ADJUSTABLE)
+            schedule.every().day.at(settings.heure_ce_soir).do(schedule_find_price_today, key).tag(ADJUSTABLE)
+            schedule.every(settings.minutes_releve).minutes.do(
+                schedule_update_random_price, key, settings.jours_suivis
+            ).tag(ADJUSTABLE)
+        if data_client.get("calcul") and data_client.get("channelManager") and data_client.get("dispo"):
+            schedule.every(settings.minutes_calcul).minutes.do(yield_revenue, key).tag(ADJUSTABLE)
+    _applied_settings = settings.model_dump()
+    logger.info(f"Settings applied: {settings.model_dump_json(exclude={'id'})}")
+
+
 def load_clients():
+    fill_database()
     for data_client in read_clients().values():
         if data_client.get("veille"):
             start_history(data_client["key"], data_client.get("copies"))
-            schedule.every(7).to(13).minutes.do(schedule_fill_one_missing_price_random, data_client["key"])
-            schedule.every().day.at("01:10").do(schedule_find_price_today, data_client["key"])
-            schedule.every(10).minutes.do(
-                schedule_update_random_price,
-                data_client["key"],
-                data_client.get("days", 30),
-            )
-        if data_client.get("calcul") and data_client.get("channelManager") and data_client.get("dispo"):
-            schedule.every(10).minutes.do(yield_revenue, data_client["key"])
-
         schedule.every(2).minutes.do(watch_config, data_client["key"], data_client)
         schedule.every().day.at("00:05").do(cleanup, data_client["key"])
+    watch_settings()
+    schedule.every(1).minutes.do(watch_settings)
 
 
 def run_due_jobs():

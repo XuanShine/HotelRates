@@ -65,29 +65,17 @@
 
 
 import json
-import os
 
 import numpy as np
 import pandas as pd
-import yaml
 from loguru import logger
 
 from .adapters.sheets import describe_dates, export_values, load_df
-from .limits import MAX_PRICE, MIN_PRICE, outliers
-from .paths import REPO_ROOT
+from .database import competitors
+from .limits import outliers, price_bounds
 
-YAML_HOTELS = os.path.join(REPO_ROOT, "hotels.yml")
-
-with open(YAML_HOTELS, "r") as f_in:
-    HOTELS = yaml.safe_load(f_in)
-SHORT_TO_ID = {
-    hotel['short']: hotel['id_tripadvisor'] 
-    for hotel in HOTELS.values()
-}
-SHORT_NAMES = [data['short'] for data in HOTELS.values()]
-
-def calcul_price(ecart_TO, echelle_a_comparer:list):
-    """Prix entre le moins cher (écart -25) et le plus cher (écart +15) de l'échelle.
+def calcul_price(ecart_TO, echelle_a_comparer:list, prix_min):
+    """Prix entre le moins cher (écart -25) et le plus cher (écart +15) de l'échelle, jamais sous `prix_min`.
 
     NaN si l'écart est inconnu ou si l'échelle n'a aucun prix.
     """
@@ -99,7 +87,7 @@ def calcul_price(ecart_TO, echelle_a_comparer:list):
         return np.nan
     # echelle_a_comparer: prix des concurrent
     ecarts = np.linspace(-25, 15, len(echelle_a_comparer)).tolist()
-    prix_conseille = max(MIN_PRICE, np.interp(ecart_TO, ecarts, sorted(echelle_a_comparer)))
+    prix_conseille = max(prix_min, np.interp(ecart_TO, ecarts, sorted(echelle_a_comparer)))
     return prix_conseille
 
 def calcul_ecart(jours_restants, libre, dispo):
@@ -165,10 +153,11 @@ def evaluer_performance_booking(jours_restants, to_actuel):
 
 def prix_concurrents(df):
     """Prix des concurrents sans valeur aberrante, les trous étant comblés par la nuit voisine."""
-    absents = [name for name in SHORT_NAMES if name not in df.columns]
+    noms = competitors()
+    absents = [name for name in noms if name not in df.columns]
     if absents:
-        logger.warning(f"Concurrents de hotels.yml sans colonne dans le Sheet: {', '.join(absents)}")
-    presents = [name for name in SHORT_NAMES if name in df.columns]
+        logger.warning(f"Concurrents sans colonne dans le Sheet: {', '.join(absents)}")
+    presents = [name for name in noms if name in df.columns]
     prix = df[presents].apply(pd.to_numeric, errors="coerce")
     aberrants = outliers(prix)
     for hotel in presents:
@@ -177,7 +166,7 @@ def prix_concurrents(df):
     return prix.mask(aberrants).ffill().bfill()
 
 
-def prix_selon_maj(maj, ecart_TO, concurrents):
+def prix_selon_maj(maj, ecart_TO, concurrents, prix_min):
     """Prix d'une nuit selon la colonne `maj`. NaN : garder le prix en place.
 
     vide : suit les concurrents
@@ -188,11 +177,11 @@ def prix_selon_maj(maj, ecart_TO, concurrents):
     texte = "" if pd.isna(maj) else str(maj).strip()
     if texte.startswith("["):
         try:
-            return calcul_price(ecart_TO, json.loads(texte))
+            return calcul_price(ecart_TO, json.loads(texte), prix_min)
         except ValueError:  # liste mal écrite
             return np.nan
     pourcentage = pd.to_numeric(texte or 0, errors="coerce")
-    return (1 + pourcentage / 100) * calcul_price(ecart_TO, concurrents)
+    return (1 + pourcentage / 100) * calcul_price(ecart_TO, concurrents, prix_min)
 
 
 def calcul_price_df(df):
@@ -204,14 +193,15 @@ def calcul_price_df(df):
         for nuit, libre, dispo in occupation.itertuples()
     ]
     concurrents = prix_concurrents(df)
+    prix_min, prix_max = price_bounds()
     prix = pd.Series(
         [
-            prix_selon_maj(maj, ecart_TO, concurrents.loc[nuit].tolist())
+            prix_selon_maj(maj, ecart_TO, concurrents.loc[nuit].tolist(), prix_min)
             for nuit, maj, ecart_TO in zip(df.index, df["maj"], df["ecart_TO"])
         ],
         index=df.index,
         dtype=float,
-    ).clip(upper=MAX_PRICE).round(2)
+    ).clip(upper=prix_max).round(2)
 
     fige = df["maj"].astype(str).str.strip().str.lower() == "non"
     a_verifier = df.index[prix.isna() & ~fige]

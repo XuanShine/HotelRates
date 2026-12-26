@@ -13,13 +13,32 @@ from xmlrpc.server import SimpleXMLRPCServer
 from gspread.utils import a1_to_rowcol, fill_gaps
 from loguru import logger
 
-from hotelrates import wubook_api
+from hotelrates import database, wubook_api
 from hotelrates.adapters import sheets
+from hotelrates.models import Hotel, Settings
 
 # The history, the journal and the sessions of the tests never go to the project folder.
 os.environ["DATA_DIR"] = tempfile.mkdtemp(prefix="hotelrates-tests-")
 os.environ["NICEGUI_STORAGE_PATH"] = os.path.join(os.environ["DATA_DIR"], "sessions")
 atexit.register(shutil.rmtree, os.environ["DATA_DIR"], ignore_errors=True)
+
+
+# Columns of the Sheet that count in the price, in a new database.
+COMPETITORS = [hotel.short for hotel in database.first_hotels() if hotel.concurrent]
+
+
+def change_settings(**changes):
+    """What the settings page of the interface saves."""
+    with database.open_session() as session:
+        session.get(Settings, 1).sqlmodel_update(changes)
+
+
+def use_hotels(**trip_keys):
+    """Make a new database hold only these competitors, given as column=TripAdvisor id."""
+    return patch.object(database, "first_hotels", lambda: [
+        Hotel(id=short.lower(), name=short, short=short, id_tripadvisor=trip_key, concurrent=True)
+        for short, trip_key in trip_keys.items()
+    ])
 
 
 def night(offset):

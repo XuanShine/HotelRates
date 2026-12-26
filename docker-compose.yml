@@ -40,4 +40,4 @@ services:
       MIN_PRICE:
       MAX_PRICE:
     volumes:
-      - ./data:/app/data:ro
+      - ./data:/app/data  # l'interface y enregistre les hôtels et les réglages

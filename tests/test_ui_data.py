@@ -13,14 +13,15 @@ import requests
 
 sys.path[:0] = [str(Path(__file__).resolve().parents[1] / "src"), str(Path(__file__).parent)]
 
-from fakes import FakeWorksheet, data_folder, night, use_worksheets
-from hotelrates import config, history, price
+from fakes import COMPETITORS, FakeWorksheet, change_settings, data_folder, night, use_worksheets
+from hotelrates import config, database, history, price
 from hotelrates.adapters import sheets
+from hotelrates.models import Hotel
 from hotelrates.ui import charts, data
 from hotelrates.ui.formats import NBSP, ago, euros, full_day, number, plural, short_day
 
 TODAY = pd.Timestamp.now().normalize()
-HEADER = ["  ", "Evenement", "maj", "Dispo", "Libre", "Aroma", "ecart_TO", *price.SHORT_NAMES, "EspritDAzur", "Notes"]
+HEADER = ["  ", "Evenement", "maj", "Dispo", "Libre", "Aroma", "ecart_TO", *COMPETITORS, "EspritDAzur", "Notes"]
 
 
 def day(offset):
@@ -57,7 +58,7 @@ class RuleTests(unittest.TestCase):
         self.assertEqual(data.parse_rule("[95]"), ("fixed", 95))
         for maj in ("10%", "[95", "[]", "peut-être"):
             self.assertEqual(data.parse_rule(maj), ("unreadable", maj))
-            self.assertTrue(pd.isna(price.prix_selon_maj(maj, 0, [80, 90])), maj)
+            self.assertTrue(pd.isna(price.prix_selon_maj(maj, 0, [80, 90], 45)), maj)
 
     def test_the_editor_writes_what_the_scheduler_understands(self):
         for kind, value, cell, computed in (
@@ -70,7 +71,7 @@ class RuleTests(unittest.TestCase):
             ("scale", "75 100 150", "[75, 100, 150]", 100),
         ):
             self.assertEqual(data.rule_cell(kind, value), cell)
-            self.assertAlmostEqual(price.prix_selon_maj(cell, -5, [60, 90, 120]), computed)
+            self.assertAlmostEqual(price.prix_selon_maj(cell, -5, [60, 90, 120], 45), computed)
         self.assertEqual(data.rule_cell("frozen"), "non")
 
     def test_wrong_entries_are_refused(self):
@@ -103,13 +104,27 @@ class SheetTests(unittest.TestCase):
         self.assertEqual((tonight["occupancy"], tonight["target"], tonight["gap"]), (0, 95, -95))
 
     def test_competitors_outside_the_computation_are_told_apart(self):
-        self.assertEqual(list(self.sheet.competitors), [*price.SHORT_NAMES, "EspritDAzur"])
+        self.assertEqual(list(self.sheet.competitors), [*COMPETITORS, "EspritDAzur"])
         self.assertNotIn("EspritDAzur", self.sheet.used)
         lines = {line["hotel"]: line for line in self.sheet.night_prices(day(1), history.competitor_prices())}
-        absurd = price.SHORT_NAMES[4]
+        absurd = COMPETITORS[4]
         self.assertTrue(lines[absurd]["ignored"])
         self.assertFalse(lines["EspritDAzur"]["used"])
         self.assertEqual(self.sheet.nights.loc[day(1), "high"], 120)
+
+    def test_a_hotel_no_longer_in_the_list_is_no_longer_shown(self):
+        with database.open_session() as session:
+            session.delete(session.get(Hotel, "espritdazur"))
+        self.assertEqual(list(data.read_sheet("key", fresh=True).competitors), COMPETITORS)
+
+    def test_the_price_limits_come_from_the_settings(self):
+        change_settings(prix_min=70, prix_max=200)
+        sheet = data.read_sheet("key", fresh=True)
+        self.assertEqual(sheet.nights.loc[[day(0), day(4)], "price"].tolist(), [70, 200])
+        self.assertIn(f"ramenés à 200{NBSP}€", sheet.nights.loc[day(4), "problems"][0])
+        self.assertEqual([sheet.price_with_rule(day(0), maj) for maj in ("", "[900, 950]")], [70, 200])
+        with self.assertRaisesRegex(ValueError, "entre 70 et 200"):
+            data.rule_cell("fixed", 250)
 
     def test_preview_equals_the_computed_price(self):
         for maj in ("", 25, -60, "[95]", "[250, 500]", "[75, 100, 150]", 300):
@@ -205,6 +220,14 @@ class StatusTests(unittest.TestCase):
         self.assertEqual(self.status((90, done), (4, "cleanup... DONE"))[0], "warning")
         self.assertEqual(self.status((1, "Before Scheduler"))[0], "warning")
         self.assertEqual(self.status((45, done))[:2], ("error", "Automate arrêté depuis le 26/12/2026 à 14:15"))
+
+    def test_rarer_jobs_are_waited_for_longer(self):
+        done, reading = "yield_revenue... DONE", "update_random_price... DONE"
+        with data_folder():
+            change_settings(minutes_calcul=120, minutes_releve=30, minutes_prix_manquant=30)
+            self.assertEqual(self.status((110, done), (45, reading))[0], "ok")
+            self.assertEqual(self.status((400, done), (45, reading))[0], "warning")
+            self.assertEqual(self.status((110, done), (100, reading))[0], "error")
 
     def test_answer_to_an_update_request(self):
         def answer(*entries, minutes=10):
