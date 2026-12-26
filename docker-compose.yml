@@ -34,8 +34,10 @@ services:
     environment:
       TZ: Europe/Paris
       UI_HOST: 0.0.0.0
-      # Repris de .env. L'interface n'a pas besoin des identifiants WuBook, elle ne les reçoit pas.
+      # Repris de .env. Les identifiants WuBook ne lui servent qu'à lire les types de chambres.
       GOOGLE_SHEET_PRIVATE_KEY:
+      WUBOOK_TOKEN:
+      WUBOOK_LCODE:
       UI_PASSWORD:
       API_TOKEN:
       MIN_PRICE:

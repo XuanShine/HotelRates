@@ -40,6 +40,7 @@ Par défaut, seule la machine qui l'héberge y a accès. Pour l'ouvrir d'ailleur
 | Chambres libres, règle et événement de mes nuits | table `etatnuit` de la même base |
 | Hôtels : le mien, les concurrents, ceux seulement suivis | table `hotel` de la même base |
 | Réglages de l'automate | table `reglages` de la même base |
+| Types de chambres WuBook et leur choix « Synchro adulte » | table `typechambre` de la même base |
 | Journal de l'automate | `data/automate.log` |
 
 **Sauvegarder `data/`** : une nuit passée disparaît du Sheet, l'historique est sa seule trace. La page Historique permet aussi de télécharger la base ou un fichier CSV (bouton « Exporter »).
@@ -63,18 +64,41 @@ Une copie de Feuille1 gardée dans un autre onglet peut servir de point de compa
 
 L'automate la reprend à son prochain démarrage, une seule fois : l'onglet peut ensuite être supprimé.
 
-## Prix pour 1 à 4 adultes
+## Dashboard
 
-Le menu « Adultes » de l'interface affiche quatre pages (1, 2, 3 et 4 adultes) avec les prix publics de mon hôtel et de tous les hôtels suivis, lus sur Xotelo. Le prix affiché pour mon hôtel est son prix public : il peut différer de celui envoyé à WuBook.
+Page d'accueil de l'interface (`/`), avec quatre onglets pour **1, 2, 3 et 4 personnes** :
 
-L'automate relève une nuit toutes les 30 minutes par défaut (environ 2 jours pour couvrir 90 nuits). La fréquence se règle dans « Paramètres » → « Autres paramètres ».
+- **Date** : date de la nuit et événement éventuel du Google Sheet.
+- **Occupation** : taux d'occupation et chambres libres (du Sheet).
+- **Prix actuel** : mon prix lu dans WuBook, dans le type de chambre choisi page « Synchro WuBook » (si plusieurs types ont le même nombre d'adultes, le moins cher est retenu ; `–` si aucun type n'est choisi).
+- **Prix calculé** : pour 2 personnes, le prix que l'automate envoie à WuBook ; pour 1, 3 et 4 personnes, la même formule appliquée aux concurrents de l'onglet, seulement affichée et jamais envoyée.
+- **MAJ** : règle de la nuit (cliquer sur une ligne ouvre le détail de la nuit pour consulter ou modifier la règle).
+- **Concurrents** (ou « Tous les hôtels suivis ») : derniers prix publics relevés. Pour 1, 3 et 4 personnes, ils viennent de Xotelo : l'automate relève une nuit toutes les 30 minutes par défaut (environ 2 jours pour couvrir 90 nuits ; fréquence réglable dans « Paramètres » → « Autres paramètres »).
+
+Les flèches indiquent l'écart en euros sur la **période d'évolution** choisie (`12h`, `1j`, `4j`, `1s`, `2s`, `1m`, ou `Tous` depuis le premier relevé).
+
+## Dashboard 2
+
+Page d'analyse (`/analyse`) pour **2 adultes**, sur 30 ou 90 nuits et sur la même période d'évolution (`12h`, `1j`, `4j`, `1s`, `2s`, `1m`, `Tous`). Elle regroupe cinq chiffres clés, le tableau « Nuits à regarder » (avec le prix calculé pour voir ce que l'automate va corriger), le calendrier (écart de prix, remplissage ou évolution des concurrents), le prix moyen par jour de la semaine et le comparatif « Hôtel par hôtel ».
+
+Seuils des pistes dans « Nuits à regarder » (cette page ne change aucun prix) :
+
+- **Monter ?** : remplissage en avance d'au moins 5 points et prix au moins 5 % sous les concurrents ; ou au moins la moitié des concurrents relevés sans offre (2 au moins), s'il reste des chambres et que mon prix n'est pas à plus de 10 % au-dessus d'eux ; ou concurrents en hausse d'au moins 10 % et mon prix monté de moins de la moitié.
+- **Baisser ?** : remplissage en retard d'au moins 5 points et prix au moins 5 % au-dessus des concurrents ; ou concurrents en baisse d'au moins 10 % et mon prix baissé de moins de la moitié.
+
+## Dashboard 3
+
+Page `/dashboard-3` : les mêmes informations que le Dashboard, en dessin. Chaque nuit est une ligne de prix, avec un axe en euros commun à toutes les nuits : un point par hôtel, un trait fin pour la médiane des concurrents, une barre pour mon prix et un losange pour le prix calculé. Une traînée verte (hausse) ou rouge (baisse) part du prix d'avant, sur la **période d'évolution** choisie.
+
+Cliquer sur une nuit affiche son détail à droite (en bas sur téléphone) : occupation, règle, et prix de chaque hôtel pour 1 à 4 personnes. Un prix aberrant n'est pas dessiné ; une absence d'offre s'écrit `–`.
 
 ## Paramètres
 
-Le menu « Paramètres » de l'interface a trois pages. L'automate en tient compte sans redémarrage.
+Le menu « Paramètres » de l'interface a quatre pages. L'automate en tient compte sans redémarrage.
 
 - **Mon hôtel** : nom, ville, étoiles, chambres, notes Booking et Google. Pour information : ces champs ne changent pas mes prix.
 - **Liste des hôtels** : ajouter, modifier ou retirer un hôtel (nom, ville, TripAdvisor…). Les prix d'un concurrent comptent dans le calcul des miens ; ceux des autres, comme Esprit d'Azur, sont seulement relevés. Un hôtel ajouté reçoit sa colonne dans le Sheet au relevé suivant. Un hôtel retiré garde son historique et sa colonne. Les prix sont d'abord relevés sur Xotelo, puis sur Agoda et Trip.com, où l'hôtel est cherché par son nom et sa ville.
+- **Synchro WuBook** : télécharger les types de chambres depuis WuBook (en lecture seule) et choisir pour chacun le champ « Synchro adulte » (1 à 4). Ce choix sert uniquement à lire mon prix en vente dans WuBook (affiché dans le Dashboard) ; rien n'y est envoyé.
 - **Autres paramètres** : nombre de nuits suivies, fréquence des relevés et du calcul, heure du relevé de ce soir, prix minimum et maximum.
 
 L'automate remplit la base à son premier démarrage, avec les valeurs de `src/hotelrates/database.py`. Ensuite, la base fait foi : `hotels.yml` n'existe plus et l'onglet `configHotelsConcurrents` du Sheet n'est plus lu.
@@ -116,8 +140,9 @@ Passer ensuite l'en-tête `Authorization: Bearer <API_TOKEN>` (le jeton n'ouvre 
 |---|---|
 | `GET /api/prix` | Relevés de prix (`nuit_min`, `nuit_max`, `hotel`, `adulte`, `source`, `releve_min`, `offre`, `limite`, `decalage`) |
 | `GET /api/prix/derniers` | Dernier relevé connu par nuit, hôtel et nombre d'adultes (`nuit_min` vaut aujourd'hui par défaut ; mêmes filtres sauf `releve_min`, `limite`, `decalage`) |
-| `POST /api/prix` | Ajoute de 1 à 1 000 relevés (`prix` à `null` indique une absence d'offre, hôtel complet ou fermé ; la source `wubook` est réservée à l'automate) |
+| `POST /api/prix` | Ajoute de 1 à 1 000 relevés (`prix` à `null` indique une absence d'offre, hôtel complet ou fermé ; les sources `wubook` et `wubook-lu` sont réservées à l'automate) |
 | `GET /api/hotels` | Liste des hôtels configurés |
+| `GET /api/chambres` | Types de chambres WuBook du dernier téléchargement (sans appeler WuBook) |
 
 Exemples :
 
@@ -154,8 +179,8 @@ L'interface remplit la colonne `maj` du Sheet. On peut aussi l'écrire à la mai
 
 | Option de `.env` | Effet | Par défaut |
 |---|---|---|
-| `WUBOOK_TOKEN` | jeton permanent, à créer sur https://wubook.net/wauth/wauth/dash/wired/ | |
-| `WUBOOK_LCODE` | numéro de l'hôtel dans WuBook | |
+| `WUBOOK_TOKEN` | jeton permanent, à créer sur https://wubook.net/wauth/wauth/dash/wired/ (sert aussi à la page « Synchro WuBook ») | |
+| `WUBOOK_LCODE` | numéro de l'hôtel dans WuBook (sert aussi à la page « Synchro WuBook ») | |
 | `UI_PASSWORD` | mot de passe de l'interface, fermée sans lui | |
 | `API_TOKEN` | jeton de l'API (`Authorization: Bearer …`), qui sans lui ne s'ouvre qu'avec le mot de passe de l'interface | |
 | `UI_HOST`, `UI_PORT` | adresse et port de l'interface | `127.0.0.1`, `8080` |

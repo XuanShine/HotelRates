@@ -6,7 +6,6 @@ from nicegui import app, run, ui
 
 from .. import config, journal
 from ..clients import read_clients
-from ..models import ADULTS
 from . import data
 
 COLORS = {
@@ -20,14 +19,18 @@ LEVELS = {
     "error": ("#fbe9e9", "#c53030", "error"),
     "unknown": ("#eef1f5", "#5b6b82", "help"),
 }
-PAGES = {"/": ("Prix", "sell"), "/historique": ("Historique", "show_chart"), "/automate": ("Automate", "smart_toy")}
-ADULTS_PAGES = {
-    f"/adultes/{count}": (f"{count} adulte{'s' if count > 1 else ''}", "person" if count == 1 else "group")
-    for count in ADULTS
+PAGES = {
+    "/": ("Dashboard", "dashboard"),
+    "/analyse": ("Dashboard 2", "insights"),
+    "/dashboard-3": ("Dashboard 3", "linear_scale"),
+    "/prix": ("Prix", "sell"),
+    "/historique": ("Historique", "show_chart"),
+    "/automate": ("Automate", "smart_toy"),
 }
 SETTINGS_PAGES = {
     "/parametres/hotel": ("Mon hôtel", "hotel"),
     "/parametres/hotels": ("Liste des hôtels", "format_list_bulleted"),
+    "/parametres/wubook": ("Synchro WuBook", "sync"),
     "/parametres/reglages": ("Autres paramètres", "tune"),
 }
 
@@ -49,9 +52,28 @@ body { font-family: "Inter", "Segoe UI", system-ui, sans-serif; font-size: 14px;
 .reading { display: inline-flex; align-items: center; padding: 1px 6px; border-radius: 4px; }
 .reading.up { background: #e6f2eb; color: #276749; padding-left: 0; }
 .reading.down { background: #fbe9e9; color: #c53030; padding-left: 0; }
+.folder-tabs { margin-bottom: -1px; z-index: 2; max-width: 100%; }
+.folder-tabs .q-tabs__content { gap: 4px; }
+.folder-tabs .q-tab { background: #eef1f5; color: #475569; border: 1px solid #cbd5e1; border-bottom-color: #1f4e5f;
+                      border-radius: 8px 8px 0 0; min-height: 36px; padding: 0 14px; }
+.folder-tabs .q-tab--active { background: #fff; color: #1f4e5f; font-weight: 600;
+                              border-color: #1f4e5f; border-bottom-color: #fff; }
+.folder-tabs .q-tab__indicator { display: none; }
+.folder { background: #fff; border: 1px solid #1f4e5f; border-radius: 0 8px 8px 8px; padding: 16px; width: 100%; }
+.delta { display: inline-flex; align-items: center; justify-content: flex-start; width: 46px; margin-left: 4px;
+         font-size: 12px; font-weight: 500; }
+.delta.up { color: #276749; }
+.delta.down { color: #c53030; }
+@media (max-width: 1599px) {
+  nav .nav { padding: 6px 8px; }
+  nav .nav .q-icon { display: none; }
+}
 @media (max-width: 639px) {
   nav .nav { padding: 6px 5px; font-size: 13px; }
-  nav .nav .q-icon { display: none; }
+  header .q-btn .on-left { display: none; }
+  .folder-tabs .q-tabs__content { gap: 2px; }
+  .folder-tabs .q-tab { padding: 0 5px; min-height: 32px; }
+  .folder-tabs .q-tab__label { font-size: 12px; }
   .q-table--dense .q-table th, .q-table--dense .q-table td { padding: 4px 6px; }
   .q-table th:not(.sorted) .q-table__sort-icon { display: none; }
 }
@@ -92,6 +114,14 @@ def dialog_header(dialog, title, subtitle=""):
         ui.button(icon="close", on_click=dialog.close).props("flat round dense color=info aria-label=Fermer")
 
 
+def tile(label, value, note):
+    with ui.column().classes("card gap-0.5 !p-3") as box:
+        ui.label(label).classes("muted text-xs")
+        ui.label(value).classes("text-xl font-semibold")
+        ui.label(note).classes("muted text-xs")
+    return box
+
+
 def legend(entries):
     """Légende d'un graphique : trait pour une ligne, carré pour une surface."""
     with ui.row().classes("gap-x-4 gap-y-1"):
@@ -102,7 +132,7 @@ def legend(entries):
 
 
 @contextmanager
-def frame(path):
+def frame(path, wide=False):
     """En-tête et zone centrale d'une page. Donne le nom de l'hôtel et la clé de son Sheet."""
     clients = read_clients()
     name = app.storage.user.get("client")
@@ -117,24 +147,23 @@ def frame(path):
         app.storage.user.clear()
         ui.navigate.to("/login")
 
-    ui.page_title(f"{(PAGES | ADULTS_PAGES | SETTINGS_PAGES)[path][0]} · HotelRates")
-    with ui.header().classes("bg-white text-slate-800 border-b border-slate-200 items-center px-4 py-2 gap-x-4 gap-y-1"):
+    ui.page_title(f"{(PAGES | SETTINGS_PAGES)[path][0]} · HotelRates")
+    with ui.header().classes("bg-white text-slate-800 border-b border-slate-200 items-center px-4 py-2 gap-x-4 max-sm:gap-x-2 gap-y-1"):
         with ui.row().classes("items-center gap-2 no-wrap"):
             ui.label("HotelRates").classes("text-base font-bold text-primary")
             if len(clients) > 1:
                 ui.select(list(clients), value=name, on_change=choose).props("dense borderless")
             else:
                 ui.label(name).classes("muted")
-        with ui.element("nav").classes("flex gap-1 max-lg:order-2 max-lg:w-full"):
-            _links({"/": PAGES["/"]}, path)
-            _menu("Adultes", "group", ADULTS_PAGES, path)
-            _links({target: entry for target, entry in PAGES.items() if target != "/"}, path)
+        with ui.element("nav").classes("flex flex-wrap gap-1 max-xl:order-2 max-xl:w-full"):
+            _links(PAGES, path)
             _menu("Paramètres", "settings", SETTINGS_PAGES, path)
         ui.space()
         Automation(sheet_key)
         with ui.button(icon="logout", on_click=leave).props("flat round dense color=info aria-label=Déconnexion"):
             ui.tooltip("Déconnexion")
-    with ui.column().classes("w-full max-w-[1200px] mx-auto gap-4"):
+    width = "max-w-[1800px]" if wide else "max-w-[1200px]"
+    with ui.column().classes(f"w-full {width} mx-auto gap-4"):
         yield name, sheet_key
 
 

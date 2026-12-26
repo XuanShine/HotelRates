@@ -14,7 +14,7 @@ from sqlalchemy import URL, event, inspect, text
 from sqlalchemy.exc import DBAPIError
 from sqlmodel import Session, SQLModel, create_engine, select
 
-from .models import Hotel, Settings, WUBOOK
+from .models import Hotel, Settings, TypeChambre, WUBOOK
 from .paths import db_path
 
 load_dotenv()
@@ -225,3 +225,17 @@ def followed():
 def find_hotel(short):
     """L'hôtel de cette colonne du Sheet, None s'il n'est pas dans la base."""
     return next((hotel for hotel in read_hotels() if hotel.short == short), None)
+
+
+def read_rooms():
+    """Types de chambres WuBook : chaque chambre réelle par nom, suivie de ses chambres virtuelles."""
+    rooms = _read(TypeChambre, list)
+    by_id = {room.id: room for room in rooms}
+
+    def order(room):
+        parent = by_id.get(room.parent)
+        if parent is None:
+            return (room.parent is not None, room.nom.casefold(), room.id, 0, "", 0)
+        return (False, parent.nom.casefold(), parent.id, 1, room.nom.casefold(), room.id)
+
+    return sorted(rooms, key=order)

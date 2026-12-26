@@ -18,7 +18,7 @@ sys.path[:0] = [str(Path(__file__).resolve().parents[1] / "src"), str(Path(__fil
 from fakes import COMPETITORS, FakeWorksheet, captured_logs, change_settings, data_folder, night, use_worksheets
 from hotelrates import database, history, price, scheduler, veille_competitive
 from hotelrates.limits import price_bounds
-from hotelrates.models import Hotel, Settings
+from hotelrates.models import Hotel, Settings, TypeChambre
 
 
 class HotelsTests(unittest.TestCase):
@@ -426,8 +426,9 @@ class SettingsTests(unittest.TestCase):
     def test_the_scheduler_follows_the_settings(self):
         scheduler.load_clients()
         first = {
-            "watch_config": 2, "cleanup": "00:05", "watch_settings": 1, "yield_revenue": 10, "update_random_price": 10,
-            "fill_one_missing_price_random": (7, 13), "update_prices_by_adults": 30, "find_price_today": "01:10",
+            "watch_config": 2, "cleanup": "00:05", "watch_settings": 1, "yield_revenue": 10, "read_my_prices": 10,
+            "update_random_price": 10, "fill_one_missing_price_random": (7, 13), "update_prices_by_adults": 30,
+            "find_price_today": "01:10",
         }
         self.assertEqual((self.jobs(), len(schedule.get_jobs())), (first, len(first)))
         adults_job, = [job for job in schedule.get_jobs() if scheduler._job_name(job.job_func) == "update_prices_by_adults"]
@@ -444,8 +445,8 @@ class SettingsTests(unittest.TestCase):
             scheduler.watch_settings()
         self.assertEqual(len(logs), 1)
         self.assertEqual((self.jobs(), len(schedule.get_jobs())), (first | {
-            "yield_revenue": 20, "update_random_price": 5, "fill_one_missing_price_random": (42, 78),
-            "update_prices_by_adults": 45, "find_price_today": "03:30",
+            "yield_revenue": 20, "read_my_prices": 20, "update_random_price": 5,
+            "fill_one_missing_price_random": (42, 78), "update_prices_by_adults": 45, "find_price_today": "03:30",
         }, len(first)))
         reading, = [job for job in schedule.get_jobs() if scheduler._job_name(job.job_func) == "update_random_price"]
         self.assertEqual(reading.job_func.args[1], 30)
@@ -458,6 +459,13 @@ class SettingsTests(unittest.TestCase):
             scheduler.watch_settings()
         adults_jobs = [job for job in schedule.get_jobs() if scheduler._job_name(job.job_func) == "update_prices_by_adults"]
         self.assertEqual(len(adults_jobs), 1)
+
+    def test_read_my_prices_job_is_scheduled_once_even_with_multiple_clients(self):
+        clients = {"A": {"key": "k1", "channelManager": True}, "B": {"key": "k2", "channelManager": True}}
+        with patch.object(scheduler, "read_clients", return_value=clients):
+            scheduler.watch_settings()
+        read_jobs = [job for job in schedule.get_jobs() if scheduler._job_name(job.job_func) == "read_my_prices"]
+        self.assertEqual(len(read_jobs), 1)
 
     def test_the_price_limits_apply_to_the_next_computation(self):
         df = pd.DataFrame({"maj": "[900]", "Dispo": 32, "Libre": 32, "Aroma": 80}, index=[pd.Timestamp.now().normalize()])
@@ -474,6 +482,78 @@ class ModelTests(unittest.TestCase):
             hotel = session.exec(select(Hotel).where(Hotel.id == "f1")).one()
             self.assertEqual((hotel.concurrent, hotel.mon_hotel), (False, False))
             self.assertEqual({hotel.ville, hotel.url_expedia, hotel.direct, hotel.etoiles, hotel.chambres, hotel.note_booking, hotel.note_google}, {None})
+
+    def test_read_rooms_order_and_missing_parent(self):
+        with data_folder():
+            self.assertEqual(database.read_rooms(), [])
+            with database.open_session() as session:
+                session.add_all([
+                    TypeChambre(id=3, nom="Familiale", code="fblc", personnes=3, adultes=2, enfants=1, telecharge_le="2026-12-26 15:30:00"),
+                    TypeChambre(id=2, nom="Single éco", code="sstd", personnes=1, adultes=1, parent=1, prix_lie=1, telecharge_le="2026-12-26 15:30:00"),
+                    TypeChambre(id=4, nom="Balcon virtuel", code="sblc", personnes=1, adultes=1, parent=1, telecharge_le="2026-12-26 15:30:00"),
+                    TypeChambre(id=5, nom="Orpheline", code="orph", personnes=2, adultes=2, parent=999, telecharge_le="2026-12-26 15:30:00"),
+                    TypeChambre(id=1, nom="Double éco", code="2C", personnes=2, adultes=2, telecharge_le="2026-12-26 15:30:00"),
+                ])
+            self.assertEqual([room.id for room in database.read_rooms()], [1, 4, 2, 3, 5])
+
+            for wrong in (0, 5):
+                with self.assertRaises(IntegrityError, msg=wrong), database.open_session() as session:
+                    session.get(TypeChambre, 1).synchro_adulte = wrong
+            with database.open_session() as session:
+                session.get(TypeChambre, 1).synchro_adulte = 2
+            self.assertEqual(database.read_rooms()[0].synchro_adulte, 2)
+
+    def test_database_from_a22681d_gets_typechambre_without_losing_data(self):
+        with data_folder():
+            history.db_path().parent.mkdir(parents=True, exist_ok=True)
+            with closing(sqlite3.connect(history.db_path())) as db:
+                db.executescript("""
+                    CREATE TABLE hotel (
+                        id VARCHAR NOT NULL, name VARCHAR NOT NULL, ville VARCHAR, short VARCHAR NOT NULL,
+                        id_tripadvisor VARCHAR NOT NULL, url_expedia VARCHAR, direct VARCHAR,
+                        mon_hotel BOOLEAN NOT NULL, concurrent BOOLEAN NOT NULL, etoiles INTEGER,
+                        chambres INTEGER, note_booking FLOAT, note_google FLOAT,
+                        PRIMARY KEY (id), UNIQUE (short), UNIQUE (id_tripadvisor)
+                    );
+                    CREATE TABLE reglages (
+                        id INTEGER NOT NULL, jours_suivis INTEGER NOT NULL, minutes_releve INTEGER NOT NULL,
+                        minutes_prix_manquant INTEGER NOT NULL, minutes_adultes INTEGER NOT NULL,
+                        heure_ce_soir VARCHAR NOT NULL, minutes_calcul INTEGER NOT NULL,
+                        prix_min FLOAT NOT NULL, prix_max FLOAT NOT NULL, PRIMARY KEY (id)
+                    );
+                    CREATE TABLE prixhotel (
+                        releve_le VARCHAR NOT NULL, nuit VARCHAR NOT NULL, hotel VARCHAR NOT NULL,
+                        prix FLOAT, source VARCHAR NOT NULL, adulte INTEGER NOT NULL,
+                        PRIMARY KEY (nuit, hotel, adulte, releve_le)
+                    ) WITHOUT ROWID;
+                    CREATE TABLE etatnuit (
+                        releve_le VARCHAR NOT NULL, nuit VARCHAR NOT NULL, hotel VARCHAR NOT NULL,
+                        libre INTEGER, dispo INTEGER, maj VARCHAR, evenement VARCHAR,
+                        PRIMARY KEY (nuit, hotel, releve_le)
+                    ) WITHOUT ROWID;
+                    INSERT INTO hotel VALUES ('panorama', 'Hotel Panorama', 'Grasse', 'Aroma', 'g187224-d219923', NULL, NULL, 1, 0, NULL, 32, 7.2, 3.2);
+                    INSERT INTO hotel VALUES ('laposte', 'Hotel de la Poste', 'Peymeinade', 'LaPoste', 'g1380878-d2184159', NULL, NULL, 0, 1, NULL, 13, 7.2, 3.8);
+                    INSERT INTO reglages VALUES (1, 60, 15, 20, 45, '02:00', 12, 55, 500);
+                    INSERT INTO prixhotel VALUES ('2026-12-20 10:00:00', '2027-05-12', 'LaPoste', 75, 'xotelo', 2);
+                    INSERT INTO etatnuit VALUES ('2026-12-20 10:00:00', '2027-05-12', 'Aroma', 10, 32, '20', 'Festival');
+                """)
+                db.commit()
+
+            before = history.db_path().read_bytes()
+            self.assertEqual(database.read_rooms(), [])
+            self.assertEqual(history.db_path().read_bytes(), before)
+
+            with captured_logs() as logs:
+                database.fill_database()
+            self.assertEqual(logs, [])
+
+            with closing(sqlite3.connect(history.db_path())) as db:
+                tables = {name for name, in db.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+                self.assertIn("typechambre", tables)
+                self.assertEqual(db.execute("SELECT COUNT(*) FROM prixhotel").fetchone(), (1,))
+                self.assertEqual(db.execute("SELECT COUNT(*) FROM etatnuit").fetchone(), (1,))
+            self.assertEqual(len(database.read_hotels()), 2)
+            self.assertEqual(database.read_settings().prix_min, 55)
 
 
 if __name__ == "__main__":

@@ -14,7 +14,7 @@ import pandas as pd
 ROOT = Path(__file__).resolve().parents[1]
 sys.path[:0] = [str(ROOT / "src"), str(Path(__file__).parent)]
 
-from fakes import COMPETITORS, FakeWorksheet, change_settings, data_folder, night, use_worksheets  # before nicegui: it sets its folder
+from fakes import COMPETITORS, FakeWorksheet, FakeWubook, change_settings, data_folder, night, use_worksheets  # before nicegui: it sets its folder
 
 from nicegui import ui
 from nicegui.testing.user_simulation import user_simulation
@@ -68,6 +68,8 @@ class PagesTests(unittest.IsolatedAsyncioTestCase):
             await user.open("/")
             if log_in:
                 user.find("Mot de passe").type(PASSWORD).trigger("keydown.enter")
+                await user.should_see("Période d'évolution", retries=20)
+                await user.open("/prix")
                 await user.should_see("À vérifier seulement", retries=20)
             yield user
 
@@ -84,10 +86,7 @@ class PagesTests(unittest.IsolatedAsyncioTestCase):
             await user.should_not_see("Prix des prochaines nuits")
             user.find("Mot de passe").type("au hasard").trigger("keydown.enter")
             await user.should_see("Mot de passe incorrect", retries=20)
-            for path in (
-                "/", "/adultes/1", "/adultes/2", "/adultes/3", "/adultes/4", "/historique", "/automate",
-                "/parametres/hotel", "/parametres/hotels", "/parametres/reglages", "/n-importe-quoi",
-            ):
+            for path in (*theme.PAGES, *theme.SETTINGS_PAGES, "/n-importe-quoi"):
                 response = await user.http_client.get(path)
                 self.assertEqual((response.status_code, response.headers["location"]), (307, "/login"), path)
 
@@ -95,7 +94,7 @@ class PagesTests(unittest.IsolatedAsyncioTestCase):
         with patch.dict(os.environ, API_TOKEN="secret-token"):
             async with self.user(log_in=False) as user:
                 # Without token or session: 401 JSON, never a redirect.
-                for path in ("/api/prix", "/api/hotels", "/api/docs"):
+                for path in ("/api/prix", "/api/hotels", "/api/chambres", "/api/docs"):
                     response = await user.http_client.get(path)
                     self.assertEqual(response.status_code, 401, path)
                     self.assertEqual(response.headers.get("www-authenticate"), "Bearer")
@@ -109,6 +108,7 @@ class PagesTests(unittest.IsolatedAsyncioTestCase):
                 headers = {"Authorization": "Bearer secret-token"}
                 self.assertEqual((await user.http_client.get("/api/prix", headers=headers)).status_code, 200)
                 self.assertEqual((await user.http_client.get("/api/hotels", headers=headers)).status_code, 200)
+                self.assertEqual((await user.http_client.get("/api/chambres", headers=headers)).status_code, 200)
                 for path in ("/", "/historique", "/apixyz"):
                     response = await user.http_client.get(path, headers=headers)
                     self.assertEqual((response.status_code, response.headers["location"]), (307, "/login"), path)
@@ -194,6 +194,9 @@ class PagesTests(unittest.IsolatedAsyncioTestCase):
                 user.find("Mot de passe").type(PASSWORD).trigger("keydown.enter")
                 await user.should_see("Google Sheet illisible", retries=20)
                 await user.should_see("Google est injoignable")
+                for path in ("/prix", "/analyse"):
+                    await user.open(path)
+                    await user.should_see("Google Sheet illisible", retries=20)
 
     async def test_night_dialog_shows_dash_for_no_offer(self):
         with patch.object(history, "_now", return_value=f"{TODAY:%Y-%m-%d} 14:20:00"):
@@ -371,56 +374,107 @@ class PagesTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_the_navigation_menus(self):
         async with self.user() as user:
-            adults_menu, settings_menu = sorted(user.find(ui.menu).elements, key=lambda menu: menu.id)
-            self.assertEqual([link.props["href"] for link in adults_menu.descendants() if isinstance(link, ui.link)], list(theme.ADULTS_PAGES))
-            self.assertEqual([link.props["href"] for link in settings_menu.descendants() if isinstance(link, ui.link)], list(theme.SETTINGS_PAGES))
+            nav, = [el for el in user.find(ui.element).elements if el.tag == "nav"]
+            nav_links = [child.props["href"] for child in nav.default_slot.children if isinstance(child, ui.link)]
+            self.assertEqual(nav_links, list(theme.PAGES))
+            settings_menu, = user.find(ui.menu).elements
+            settings_links = [link.props["href"] for link in settings_menu.descendants() if isinstance(link, ui.link)]
+            self.assertEqual(settings_links, list(theme.SETTINGS_PAGES))
+            self.assertEqual(settings_links, ["/parametres/hotel", "/parametres/hotels", "/parametres/wubook", "/parametres/reglages"])
 
-    async def test_adults_pages(self):
-        change_settings(minutes_adultes=45)
+    async def test_dashboard(self):
+        change_settings(jours_suivis=10)
+        with FakeWubook():
+            settings.download_rooms()
+            settings.save_room_adults(329039, 2)
+
+        twenty_days_ago = f"{TODAY - pd.Timedelta(days=20):%Y-%m-%d} 09:00:00"
+        ten_days_ago = f"{TODAY - pd.Timedelta(days=10):%Y-%m-%d} 09:00:00"
+        recent = f"{TODAY:%Y-%m-%d} 14:00:00"
+        with patch.object(history, "_now", return_value=twenty_days_ago):
+            history.save_competitor_price(iso(0), "LaPoste", 70, "xotelo")
+            history.save_competitor_price(iso(0), "EspritDAzur", 61, "xotelo")
+            history.save_read_prices({2: {iso(0): 75.0}})
+        with patch.object(history, "_now", return_value=ten_days_ago):
+            history.save_competitor_price(iso(0), "LaPoste", 76, "xotelo")
+            history.save_read_prices({2: {iso(0): 80.0}})
+        with patch.object(history, "_now", return_value=recent):
+            history.save_competitor_price(iso(0), "LaPoste", 82, "agoda")
+            history.save_competitor_price(iso(0), "Casabella", None, "xotelo")
+            history.save_read_prices({2: {iso(0): 78.0}})
+
         async with self.user() as user:
-            for count, label in ((1, "Prix pour 1 adulte"), (2, "Prix pour 2 adultes"), (3, "Prix pour 3 adultes"), (4, "Prix pour 4 adultes")):
-                await user.open(f"/adultes/{count}")
-                await user.should_see(label, retries=20)
-                await user.should_see("Aucun prix relevé pour l'instant", retries=20)
-                await user.should_see("L'automate relève une nuit toutes les 45 minutes, en commençant par ce soir.")
-            response = await user.http_client.get("/adultes/5")
-            self.assertEqual(response.status_code, 404)
+            with (
+                patch.object(history, "public_prices", wraps=history.public_prices) as read_public,
+                patch.object(history, "my_current_prices", wraps=history.my_current_prices) as read_mine,
+            ):
+                await user.open("/")
+                await user.should_see(ui.table, retries=20)
+                await until(lambda: bool(self.table(user).rows))
 
-            recent = f"{TODAY:%Y-%m-%d} 15:30:00"
-            old = f"{TODAY - pd.Timedelta(days=10):%Y-%m-%d} 09:15:00"
-            with patch.object(history, "_now", return_value=recent):
-                history.save_prices_by_adults(iso(0), [("Aroma", 2, 84), ("Ancien", 2, 50)])
-                history.save_competitor_price(iso(0), "LaPoste", 72, "agoda")
-                history.save_prices_by_adults(iso(1), [("Aroma", 2, None)])
-            with patch.object(history, "_now", return_value=old):
-                history.save_competitor_price(iso(0), "EspritDAzur", 61, "xotelo")
+                # 4 tabs present; default is 1 personne (no room selected -> "–" and link to /parametres/wubook).
+                tabs_el, = user.find(marker="adults").elements
+                tab_labels = [tab.props["label"] for tab in tabs_el.descendants() if isinstance(tab, ui.tab)]
+                self.assertEqual(tab_labels, ["1 personne", "2 personnes", "3 personnes", "4 personnes"])
+                await user.should_see("aucun type de chambre n'est choisi pour 1 personne")
+                wubook_links = [el.props["href"] for el in user.find(ui.link).elements if el.props.get("href") == "/parametres/wubook"]
+                self.assertTrue(wubook_links)
+                self.assertEqual(self.table(user).rows[0]["current"]["text"], "–")
 
-            with patch.object(history, "latest_prices", wraps=history.latest_prices) as read_adults:
-                await user.open("/adultes/2")
-                await user.should_see("2 nuits relevées sur 90", retries=20)
-                table = self.table(user)
-                self.assertEqual([col["label"] for col in table.columns], ["Nuit", "Mon prix", *COMPETITORS, "EspritDAzur"])
-                self.assertEqual(len(table.rows), 30)
-                self.assertFalse(table.pagination_controls)
-
-                tonight = table.rows[0]
-                self.assertEqual(tonight["hotel_panorama"], {"text": f"84{NBSP}€", "tip": f"{TODAY:%d/%m} à 15:30, Xotelo", "old": False})
-                self.assertEqual(tonight["hotel_laposte"], {"text": f"72{NBSP}€", "tip": f"{TODAY:%d/%m} à 15:30, Agoda", "old": False})
+                # Column order matches mockup: Date, Occupation, Prix actuel, Prix calculé, MAJ, then competitors.
                 self.assertEqual(
-                    tonight["hotel_espritdazur"],
-                    {"text": f"61{NBSP}€", "tip": f"{TODAY - pd.Timedelta(days=10):%d/%m} à 09:15, Xotelo", "old": True},
+                    [col.get("short_label", col["label"]) for col in self.table(user).columns],
+                    ["Date", "Occupation", "Prix actuel", "Prix calculé", "MAJ", *COMPETITORS],
                 )
-                self.assertIsNone(tonight["hotel_casabella"])
-                tomorrow = table.rows[1]
-                self.assertEqual(tomorrow["hotel_panorama"], {"text": "–", "tip": f"Aucune offre le {TODAY:%d/%m} à 15:30", "old": False})
-                self.assertIsNone(tomorrow["hotel_laposte"])
 
-                self.assertEqual(read_adults.call_count, 1)
-                period, = user.find(ui.toggle).elements
-                period.set_value(90)
-                await until(lambda: len(self.table(user).rows) == 90)
-                self.assertTrue(self.table(user).pagination_controls)
-                self.assertEqual(read_adults.call_count, 1)
+                # Switch to 2 personnes: room is selected, shows current price, arrow and delta.
+                tabs_el.set_value(2)
+                await until(lambda: self.table(user).rows[0]["current"]["text"] == f"78,00{NBSP}€")
+                tonight = self.table(user).rows[0]
+                self.assertEqual(tonight["current"]["delta"], {"way": "down", "icon": "keyboard_arrow_down", "text": "−2"})
+                self.assertEqual(tonight["hotel_laposte"]["text"], f"82{NBSP}€")
+                self.assertEqual(tonight["hotel_laposte"]["delta"], {"way": "up", "icon": "keyboard_arrow_up", "text": "+6"})
+                self.assertEqual(tonight["hotel_casabella"]["text"], "–")
+
+                # Changing period updates deltas without re-reading history.
+                pub_calls, mine_calls = read_public.call_count, read_mine.call_count
+                since_toggle, = user.find(marker="since").elements
+                since_toggle.set_value("Tous")
+                await until(lambda: self.table(user).rows[0]["hotel_laposte"]["delta"]["text"] == "+12")
+                self.assertEqual(self.table(user).rows[0]["current"]["delta"], {"way": "up", "icon": "keyboard_arrow_up", "text": "+3"})
+                self.assertEqual((read_public.call_count, read_mine.call_count), (pub_calls, mine_calls))
+
+                # Toggle "Tous les hôtels suivis" adds EspritDAzur.
+                hotels_toggle, = user.find(marker="hotels").elements
+                hotels_toggle.set_value("all")
+                await until(lambda: "EspritDAzur" in [col["label"] for col in self.table(user).columns])
+                self.assertEqual(self.table(user).rows[0]["hotel_espritdazur"]["text"], f"61{NBSP}€")
+                self.assertTrue(self.table(user).rows[0]["hotel_espritdazur"]["old"])
+
+                # Clicking a row opens the night dialog.
+                user.find(ui.table).trigger("rowClick", [{}, {"night": iso(0)}, 0])
+                await user.should_see("Évolution des prix pour cette nuit", retries=20)
+
+    async def test_dashboard_keeps_database_prices_when_sheet_is_unreachable(self):
+        change_settings(jours_suivis=5)
+        with FakeWubook():
+            settings.download_rooms()
+            settings.save_room_adults(405127, 1)
+        with patch.object(history, "_now", return_value=f"{TODAY:%Y-%m-%d} 10:00:00"):
+            history.save_read_prices({1: {iso(0): 68.5}})
+            history.save_prices_by_adults(iso(0), [("LaPoste", 1, 74)])
+
+        with patch.object(sheets, "open_worksheet", side_effect=ConnectionError("coupure")):
+            async with user_simulation(main_file=ROOT / "run_ui.py") as user:
+                await user.open("/")
+                user.find("Mot de passe").type(PASSWORD).trigger("keydown.enter")
+                await user.should_see("Google Sheet illisible", retries=20)
+                await until(lambda: bool(self.table(user).rows))
+                tonight = self.table(user).rows[0]
+                self.assertEqual(tonight["current"]["text"], f"68,50{NBSP}€")
+                self.assertEqual(tonight["hotel_laposte"]["text"], f"74{NBSP}€")
+                self.assertEqual(tonight["occupancy"]["text"], "–")
+                self.assertEqual(tonight["calculated"]["text"], "–")
 
     async def test_my_hotel(self):
         async with self.user() as user:
@@ -510,6 +564,52 @@ class PagesTests(unittest.IsolatedAsyncioTestCase):
             with patch.object(settings, "save_settings", side_effect=settings.Refused("Essai")):
                 user.find("Enregistrer").click()
                 await until(lambda: user.notify.contains("Non enregistré. Essai."))
+
+    async def test_wubook_rooms(self):
+        with FakeWubook() as wubook:
+            async with self.user() as user:
+                await user.open("/parametres/wubook")
+                await user.should_see("Aucun type de chambre pour l'instant")
+                await user.should_see("Le bouton « Télécharger les types de chambres » les lit dans WuBook. Il n'y change rien.")
+
+                user.find("Télécharger les types de chambres").click()
+                await until(lambda: user.notify.contains(f"3{NBSP}types de chambres téléchargés"))
+                await user.should_see(f"3{NBSP}types de chambres, téléchargés le", retries=20)
+                await user.should_see("Double économique")
+                await user.should_see("2C · 2 personnes")
+                await user.should_see("Single économique")
+                await user.should_see("sstd · 1 personne · virtuelle, liée à Double économique · suit le prix de Double économique")
+                await user.should_see("Familiale")
+                await user.should_see("fblc · 3 personnes, dont 1 enfant")
+
+                double_select, = user.find(marker="synchro-329039").elements
+                double_select.set_value(2)
+                await until(lambda: user.notify.contains("Double économique : 2 adultes"))
+                self.assertEqual(next(r for r in database.read_rooms() if r.id == 329039).synchro_adulte, 2)
+
+                await user.open("/parametres/wubook")
+                await user.should_see("Double économique", retries=20)
+                double_select, = user.find(marker="synchro-329039").elements
+                self.assertEqual(double_select.value, 2)
+
+                with patch.object(settings, "save_room_adults", side_effect=settings.Refused("Essai")) as save_mock:
+                    double_select.set_value(4)
+                    await until(lambda: user.notify.contains("Non enregistré. Essai."))
+                self.assertEqual(double_select.value, 2)
+                self.assertEqual(save_mock.call_count, 1)
+
+                double_select.set_value(None)
+                await until(lambda: user.notify.contains("Double économique : aucun"))
+                self.assertIsNone(next(r for r in database.read_rooms() if r.id == 329039).synchro_adulte)
+
+                double_select.set_value(2)
+                await until(lambda: next(r for r in database.read_rooms() if r.id == 329039).synchro_adulte == 2)
+
+                wubook.refusals = {"fetch_rooms": [-10, "Trop de requêtes"]}
+                user.find("Télécharger les types de chambres").click()
+                await until(lambda: user.notify.contains("Non téléchargé. WuBook a répondu : Trop de requêtes (code -10)."))
+                await user.should_see("Double économique")
+                self.assertEqual(len(database.read_rooms()), 3)
 
 
 if __name__ == "__main__":

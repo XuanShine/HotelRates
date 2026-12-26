@@ -1,5 +1,6 @@
 """What the settings pages accept, and what they save in the database."""
 import os
+import socket
 import sys
 import unittest
 from pathlib import Path
@@ -7,8 +8,8 @@ from unittest.mock import patch
 
 sys.path[:0] = [str(Path(__file__).resolve().parents[1] / "src"), str(Path(__file__).parent)]
 
-from fakes import COMPETITORS, FakeWorksheet, data_folder, night, use_worksheets
-from hotelrates import database, history
+from fakes import COMPETITORS, FakeWorksheet, FakeWubook, data_folder, night, use_worksheets
+from hotelrates import database, history, wubook_api
 from hotelrates.adapters import sheets
 from hotelrates.models import Settings
 from hotelrates.ui import data, settings
@@ -142,6 +143,123 @@ class SettingsPagesTests(unittest.TestCase):
         self.assertEqual(settings.rereading(8, 90, 10), f"tous les 5{NBSP}jours")
         self.assertEqual(settings.rereading(8, 30, 5), f"toutes les 20{NBSP}heures")
         self.assertEqual(settings.rereading(1, 1, 5), f"toutes les 1{NBSP}heure")
+
+    def test_download_rooms_first_and_second_time(self):
+        with FakeWubook() as wubook:
+            self.assertEqual(settings.download_rooms(), 3)
+            rooms = {room.id: room for room in database.read_rooms()}
+            self.assertEqual(set(rooms), {329039, 405127, 469743})
+            self.assertEqual(
+                (rooms[329039].nom, rooms[329039].code, rooms[329039].personnes, rooms[329039].adultes,
+                 rooms[329039].enfants, rooms[329039].parent, rooms[329039].prix_lie, rooms[329039].synchro_adulte),
+                ("Double économique", "2C", 2, 2, 0, None, None, None),
+            )
+            self.assertEqual(
+                (rooms[405127].parent, rooms[405127].prix_lie, rooms[405127].synchro_adulte),
+                (329039, 329039, None),
+            )
+            self.assertEqual(
+                (rooms[469743].personnes, rooms[469743].adultes, rooms[469743].enfants,
+                 rooms[469743].parent, rooms[469743].prix_lie),
+                (3, 2, 1, None, None),
+            )
+
+            settings.save_room_adults(329039, 2)
+            settings.save_room_adults(405127, 1)
+
+            wubook.rooms = [
+                {
+                    "id": 329039, "name": "Double confort", "shortname": "2C",
+                    "occupancy": 2, "men": 2, "children": 0, "subroom": 0, "anchorate": 0,
+                },
+                {
+                    "id": 469743, "name": "Familiale", "shortname": "fblc",
+                    "occupancy": 4, "men": 2, "children": 2, "subroom": 0,
+                },
+                {
+                    "id": 469744, "name": "Kitchenette", "shortname": "ktch",
+                    "occupancy": 2, "subroom": 0,
+                },
+            ]
+            self.assertEqual(settings.download_rooms(), 3)
+
+        rooms = {room.id: room for room in database.read_rooms()}
+        self.assertEqual(set(rooms), {329039, 469743, 469744})
+        self.assertEqual((rooms[329039].nom, rooms[329039].synchro_adulte), ("Double confort", 2))
+        self.assertEqual((rooms[469743].personnes, rooms[469743].enfants, rooms[469743].synchro_adulte), (4, 2, None))
+        self.assertEqual(
+            (rooms[469744].nom, rooms[469744].adultes, rooms[469744].enfants,
+             rooms[469744].parent, rooms[469744].prix_lie, rooms[469744].synchro_adulte),
+            ("Kitchenette", 2, 0, None, None, None),
+        )
+
+    def test_download_rooms_errors_keep_existing_rooms(self):
+        with FakeWubook() as wubook:
+            settings.download_rooms()
+            settings.save_room_adults(329039, 2)
+            before = [room.model_dump() for room in database.read_rooms()]
+
+            for token, lcode in (("", "1"), ("the-token", ""), (None, None)):
+                with (
+                    patch.multiple(wubook_api, token=token, lcode=lcode),
+                    patch.object(wubook_api, "fetch_rooms", side_effect=AssertionError("must not call WuBook")),
+                    self.assertRaises(settings.Refused) as err,
+                ):
+                    settings.download_rooms()
+                self.assertIn("Identifiants WuBook absents", str(err.exception))
+                self.assertEqual([room.model_dump() for room in database.read_rooms()], before)
+
+            with patch.object(wubook_api, "token", "wrong"), self.assertRaises(settings.Refused) as err:
+                settings.download_rooms()
+            self.assertIn("WuBook refuse ces identifiants", str(err.exception))
+            self.assertEqual([room.model_dump() for room in database.read_rooms()], before)
+
+            wubook.refusals = {"fetch_rooms": [-10, "Too many requests"]}
+            with self.assertRaises(settings.Refused) as err:
+                settings.download_rooms()
+            self.assertEqual(str(err.exception), "WuBook a répondu : Too many requests (code -10)")
+            self.assertEqual([room.model_dump() for room in database.read_rooms()], before)
+
+            wubook.refusals = {}
+            wubook.rooms = []
+            with self.assertRaises(settings.Refused) as err:
+                settings.download_rooms()
+            self.assertEqual(str(err.exception), "WuBook n'a renvoyé aucun type de chambre : la liste n'a pas changé")
+            self.assertEqual([room.model_dump() for room in database.read_rooms()], before)
+
+        with socket.socket() as closed:
+            closed.bind(("127.0.0.1", 0))
+            port = closed.getsockname()[1]
+        with (
+            patch.multiple(
+                wubook_api,
+                url=f"http://127.0.0.1:{port}/",
+                token="the-token", lcode="1",
+                RPC_ATTEMPTS=1, RPC_BACKOFF_SECONDS=0, RPC_TIMEOUT=2,
+            ),
+            self.assertRaises(settings.Refused) as err,
+        ):
+            settings.download_rooms()
+        self.assertEqual(str(err.exception), "WuBook est injoignable : réessayer dans quelques minutes")
+        self.assertEqual([room.model_dump() for room in database.read_rooms()], before)
+
+    def test_save_room_adults(self):
+        with FakeWubook():
+            settings.download_rooms()
+        for value in (1, 4, None):
+            settings.save_room_adults(329039, value)
+            room = next(r for r in database.read_rooms() if r.id == 329039)
+            self.assertEqual(room.synchro_adulte, value)
+
+        settings.save_room_adults(329039, 2)
+        for wrong in (0, 5, True, 2.5):
+            with self.assertRaises(settings.Refused, msg=wrong):
+                settings.save_room_adults(329039, wrong)
+        self.assertEqual(next(r for r in database.read_rooms() if r.id == 329039).synchro_adulte, 2)
+
+        with self.assertRaises(settings.Refused) as err:
+            settings.save_room_adults(999999, 2)
+        self.assertEqual(str(err.exception), "Ce type de chambre n'est plus dans la liste")
 
 
 if __name__ == "__main__":

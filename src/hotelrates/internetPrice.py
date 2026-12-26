@@ -1,10 +1,11 @@
-"""Envoi des prix de Feuille2 vers WuBook."""
+"""Envoi des prix de Feuille2 vers WuBook, et lecture de mes prix en vente."""
 import pandas as pd
 from loguru import logger
 
+from . import database
 from .adapters.sheets import describe_dates, load_df
 from .limits import price_bounds
-from .wubook_api import room_to_code, upload_prices
+from .wubook_api import fetch_prices, room_to_code, upload_prices
 
 
 def upload_prices_df(df):
@@ -36,6 +37,44 @@ def upload_prices_df(df):
             for name in rooms
         },
     )
+
+
+def read_my_prices(days):
+    """Lit dans WuBook mes prix en vente pour les `days` prochaines nuits, selon « Synchro adulte ».
+
+    Renvoie {adultes: {nuit (Timestamp): prix}}. Si plusieurs types de chambres ont le même nombre
+    d'adultes, le prix le moins cher est gardé. Un prix absent, non numérique ou inférieur à 0,01 € est ignoré.
+    """
+    by_adults = {}
+    for room in database.read_rooms():
+        if room.synchro_adulte is not None:
+            by_adults.setdefault(room.synchro_adulte, []).append(room.id)
+    if not by_adults:
+        return {}
+
+    today = pd.Timestamp.now().normalize()
+    nights = pd.date_range(today, periods=max(1, int(days)))
+    room_ids = [room_id for ids in by_adults.values() for room_id in ids]
+    raw = fetch_prices(nights[0].strftime("%d/%m/%Y"), nights[-1].strftime("%d/%m/%Y"), room_ids)
+
+    result = {}
+    for adults, ids in by_adults.items():
+        per_night = {}
+        for room_id in ids:
+            values = raw.get(str(room_id)) or []
+            for night, value in zip(nights, values):
+                if isinstance(value, bool) or value is None:
+                    continue
+                try:
+                    amount = float(value)
+                except (TypeError, ValueError):
+                    continue
+                if pd.isna(amount) or amount < 0.01:
+                    continue
+                if night not in per_night or amount < per_night[night]:
+                    per_night[night] = amount
+        result[adults] = per_night
+    return result
 
 
 if __name__ == "__main__":

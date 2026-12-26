@@ -9,9 +9,10 @@ import pandas as pd
 
 sys.path[:0] = [str(Path(__file__).resolve().parents[1] / "src"), str(Path(__file__).parent)]
 
-from fakes import FakeWubook, captured_logs, night
-from hotelrates import wubook_api
+from fakes import FakeWubook, captured_logs, data_folder, night
+from hotelrates import internetPrice, wubook_api
 from hotelrates.internetPrice import upload_prices_df
+from hotelrates.ui import settings
 
 ROOM = wubook_api.room_to_code["2C"]
 
@@ -60,16 +61,37 @@ class UploadTests(unittest.TestCase):
 
     def test_refusals_are_errors(self):
         self.wubook.refusals = {"update_plan_prices": [-10, "Too many requests"]}
-        with self.assertRaisesRegex(wubook_api.WubookError, "Too many requests"):
+        with self.assertRaisesRegex(wubook_api.WubookError, "Too many requests") as err:
             upload_prices_df(feuille2({0: 80}))
+        self.assertEqual((err.exception.code, err.exception.reason), (-10, "Too many requests"))
         self.assertEqual(self.in_wubook(), {})
 
     def test_a_missing_or_wrong_token_is_an_error(self):
-        for token, message in ((None, "WUBOOK_TOKEN is not set"), ("", "WUBOOK_TOKEN is not set"), ("old", "Wrong token")):
+        for token, message, code, reason in (
+            (None, "WUBOOK_TOKEN is not set", None, None),
+            ("", "WUBOOK_TOKEN is not set", None, None),
+            ("old", "Wrong token", -1, "Wrong token"),
+        ):
             with patch.object(wubook_api, "token", token):
-                with self.assertRaisesRegex(wubook_api.WubookError, message):
+                with self.assertRaisesRegex(wubook_api.WubookError, message) as err:
                     upload_prices_df(feuille2({0: 80}))
+                self.assertEqual((err.exception.code, err.exception.reason), (code, reason))
         self.assertEqual(self.in_wubook(), {})
+
+    def test_room_sync_choice_does_not_change_uploaded_prices(self):
+        with data_folder():
+            upload_prices_df(feuille2({0: 80, 1: 95}))
+            without_choice = list(self.wubook.updates)
+
+            self.wubook.prices.clear()
+            self.wubook.updates.clear()
+            settings.download_rooms()
+            settings.save_room_adults(329039, 1)
+            settings.save_room_adults(405127, 3)
+            settings.save_room_adults(469743, 4)
+
+            upload_prices_df(feuille2({0: 80, 1: 95}))
+            self.assertEqual(self.wubook.updates, without_choice)
 
     def test_everything_is_sent_when_current_prices_are_unknown(self):
         upload_prices_df(feuille2({0: 80, 1: 81}))
@@ -84,6 +106,40 @@ class UploadTests(unittest.TestCase):
                 upload_prices_df(feuille2(prices))
         with self.assertRaises(ValueError):
             upload_prices_df(feuille2({0: 80}).rename(columns={"2C": "autre"}))
+        self.assertEqual(self.wubook.updates, [])
+
+
+class ReadMyPricesTests(unittest.TestCase):
+    def setUp(self):
+        self.enterContext(data_folder())
+        self.wubook = FakeWubook()
+        self.enterContext(self.wubook)
+
+    def test_no_room_selected_returns_empty_without_calling_wubook(self):
+        with patch.object(internetPrice, "fetch_prices", side_effect=AssertionError("must not call WuBook")):
+            self.assertEqual(internetPrice.read_my_prices(3), {})
+        self.assertEqual(self.wubook.updates, [])
+
+    def test_cheapest_room_wins_zero_ignored_and_nothing_uploaded(self):
+        settings.download_rooms()
+        settings.save_room_adults(329039, 2)
+        settings.save_room_adults(469743, 2)
+        settings.save_room_adults(405127, 1)
+
+        today = pd.Timestamp.now().normalize()
+        d0, d1, d2 = (today + pd.Timedelta(days=n) for n in range(3))
+        self.wubook.prices = {
+            ("329039", night(0)): 95.0,
+            ("469743", night(0)): 82.0,  # cheaper for 2 adults
+            ("329039", night(1)): 0.0,   # ignored
+            ("469743", night(1)): 90.0,
+            ("329039", night(2)): 0.0,   # both 0 -> night omitted
+            ("469743", night(2)): 0.0,
+            ("405127", night(0)): 65.5,
+        }
+
+        found = internetPrice.read_my_prices(3)
+        self.assertEqual(found, {1: {d0: 65.5}, 2: {d0: 82.0, d1: 90.0}})
         self.assertEqual(self.wubook.updates, [])
 
 

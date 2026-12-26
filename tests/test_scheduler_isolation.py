@@ -147,6 +147,20 @@ class YieldRevenueTests(unittest.TestCase):
             self.assertIn("Wrong login", text)
             self.assertNotIn(wubook_api.token, text)
 
+    def test_read_my_prices_failure_does_not_block_upload_or_update_go_reset(self):
+        cfg = FakeWorksheet("config", [["config", "Nom", "value"], ["update_go", "Exécuter", True]])
+        with (
+            use_worksheets(self.feuille1, Feuille2(self.feuille1), cfg),
+            patch.object(scheduler.internetPrice, "read_my_prices", side_effect=wubook_api.WubookError("refus lecture", -10, "refus lecture")),
+            captured_logs() as logs,
+        ):
+            scheduler.watch_config("key", {"calcul": True, "channelManager": True, "dispo": True})
+        expected = {night(100): 82.5, night(103): 250, night(104): 82.5}
+        self.assertEqual({day: value for (_, day), value in self.wubook.prices.items()}, expected)
+        self.assertIs(cfg.grid[1][2], False)
+        self.assertIn("INFO UPDATE_GO... DONE\n", logs)
+        self.assertTrue(any(line.startswith("ERROR read_my_prices... FAILED") for line in logs), logs)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -10,8 +10,9 @@ from fastapi.testclient import TestClient
 sys.path[:0] = [str(Path(__file__).resolve().parents[1] / "src"), str(Path(__file__).parent)]
 
 from fakes import data_folder
-from hotelrates import api, database, history
+from hotelrates import api, database, history, wubook_api
 from hotelrates.limits import MAX_COMPETITOR_PRICE
+from hotelrates.ui import settings
 
 
 class ApiTests(unittest.TestCase):
@@ -21,7 +22,7 @@ class ApiTests(unittest.TestCase):
 
     def test_openapi_contract(self):
         spec = self.client.get("/openapi.json").json()
-        self.assertEqual(set(spec["paths"]), {"/prix", "/prix/derniers", "/hotels"})
+        self.assertEqual(set(spec["paths"]), {"/prix", "/prix/derniers", "/hotels", "/chambres"})
         self.assertEqual(set(spec["paths"]["/prix"]), {"get", "post"})
         self.assertEqual(
             (spec["paths"]["/prix"]["get"]["summary"], spec["paths"]["/prix"]["get"]["tags"]),
@@ -39,8 +40,17 @@ class ApiTests(unittest.TestCase):
             (spec["paths"]["/hotels"]["get"]["summary"], spec["paths"]["/hotels"]["get"]["tags"]),
             ("Hôtels", ["Hôtels"]),
         )
+        self.assertEqual(
+            (spec["paths"]["/chambres"]["get"]["summary"], spec["paths"]["/chambres"]["get"]["tags"]),
+            ("Types de chambres", ["Chambres"]),
+        )
         prix_schema = spec["components"]["schemas"]["PrixHotel"]
         self.assertEqual(set(prix_schema["properties"]), {"releve_le", "nuit", "hotel", "prix", "source", "adulte"})
+        room_schema = spec["components"]["schemas"]["TypeChambre"]
+        self.assertEqual(
+            set(room_schema["properties"]),
+            {"id", "nom", "code", "personnes", "adultes", "enfants", "parent", "prix_lie", "synchro_adulte", "telecharge_le"},
+        )
 
     def test_list_hotels(self):
         response = self.client.get("/hotels")
@@ -49,6 +59,27 @@ class ApiTests(unittest.TestCase):
         self.assertEqual(len(hotels), len(database.first_hotels()))
         self.assertEqual(hotels[0]["short"], "Aroma")
         self.assertTrue(hotels[0]["mon_hotel"])
+
+    def test_list_rooms(self):
+        from fakes import FakeWubook
+
+        with patch.object(wubook_api, "fetch_rooms", side_effect=AssertionError("must not call WuBook")):
+            response = self.client.get("/chambres")
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(response.json(), [])
+
+        with FakeWubook():
+            settings.download_rooms()
+            settings.save_room_adults(329039, 2)
+
+        with patch.object(wubook_api, "fetch_rooms", side_effect=AssertionError("must not call WuBook")):
+            response = self.client.get("/chambres")
+        self.assertEqual(response.status_code, 200)
+        rooms = response.json()
+        self.assertEqual([room["id"] for room in rooms], [329039, 405127, 469743])
+        self.assertEqual(rooms[0]["synchro_adulte"], 2)
+        self.assertEqual((rooms[1]["parent"], rooms[1]["prix_lie"]), (329039, 329039))
+        self.assertIsNone(rooms[2]["prix_lie"])
 
     def test_get_prices_filters_and_pagination(self):
         today = date.today()
@@ -149,6 +180,7 @@ class ApiTests(unittest.TestCase):
             valid | {"source": "A"},
             valid | {"source": "Source_MAJ"},
             valid | {"source": "wubook"},
+            valid | {"source": "wubook-lu"},
             valid | {"adulte": 0},
             valid | {"adulte": 5},
             valid | {"nuit": "0001-01-01"},
@@ -168,6 +200,7 @@ class ApiTests(unittest.TestCase):
 
         # French error messages for business rules
         self.assertIn("wubook", str(self.client.post("/prix", json=[valid | {"source": "wubook"}]).json()["detail"]))
+        self.assertIn("wubook-lu", str(self.client.post("/prix", json=[valid | {"source": "wubook-lu"}]).json()["detail"]))
         self.assertIn("futur", str(self.client.post("/prix", json=[valid | {"releve_le": future}]).json()["detail"]))
         self.assertIn("2020", str(self.client.post("/prix", json=[valid | {"nuit": "2207-05-12"}]).json()["detail"]))
         self.assertIn("2020", str(self.client.post("/prix", json=[valid | {"releve_le": "0001-01-01T00:00:00Z"}]).json()["detail"]))

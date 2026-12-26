@@ -93,23 +93,47 @@ class HistoryTests(unittest.TestCase):
     def test_my_sent_and_public_prices_are_never_mixed(self):
         with at("2026-12-26 08:00:00"):
             history.save_my_prices(self.my_nights())
+        with at("2026-12-26 08:30:00"):
+            history.save_read_prices({2: {day(0): 82.5}, 1: {day(0): 70.0}})
         with at("2026-12-26 09:00:00"):
             history.save_prices_by_adults(day(0), [("Aroma", 2, 95), ("Aroma", 1, 75)])
             history.save_competitor_price(day(0), "LaPoste", 72, "xotelo")
 
         self.assertEqual(history.my_prices(day(0), day(0))["prix"].tolist(), [80])
+        self.assertEqual(history.my_current_prices(day(0), day(0), adults=2)["prix"].tolist(), [82.5])
         self.assertEqual(history.competitor_prices(day(0), day(0))["hotel"].tolist(), ["LaPoste"])
         pub = history.public_prices(day(0), day(0), adults=2).set_index("hotel")["prix"].to_dict()
         self.assertEqual(pub, {"Aroma": 95, "LaPoste": 72})
 
-        both = history.latest_prices(day(0), day(0), adults=2, sent=None)
-        aroma = both[both["hotel"] == "Aroma"].set_index("source")["prix"].to_dict()
-        self.assertEqual(aroma, {"wubook": 80, "xotelo": 95})
+        all_latest = history.latest_prices(day(0), day(0), adults=2, sent=None)
+        aroma = all_latest[all_latest["hotel"] == "Aroma"].set_index("source")["prix"].to_dict()
+        self.assertEqual(aroma, {"wubook": 80, "wubook-lu": 82.5, "xotelo": 95})
         self.assertEqual(history.latest_prices(day(0), day(0), adults=2, sent=True)["prix"].tolist(), [80])
         self.assertEqual(
             history.latest_prices(day(0), day(0), adults=2, sent=False).set_index("hotel")["prix"].to_dict(),
             {"Aroma": 95, "LaPoste": 72},
         )
+        # sent=False excludes both wubook and wubook-lu even without latest.
+        self.assertFalse(set(r["source"] for r in history.find_prices(sent=False)) & {"wubook", "wubook-lu"})
+
+    def test_save_read_prices_keeps_only_changes_and_never_overwrites_sent_same_second(self):
+        with at("2026-12-26 10:00:00"):
+            self.assertEqual(history.save_read_prices({1: {day(0): 70.0}, 2: {day(0): 85.0}}), 2)
+        with at("2026-12-26 10:10:00"):
+            self.assertEqual(history.save_read_prices({1: {day(0): 70.0}, 2: {day(0): 85.0}}), 0)
+        with at("2026-12-26 10:20:00"):
+            self.assertEqual(history.save_read_prices({1: {day(0): 70.0}, 2: {day(0): 88.0}}), 1)
+        self.assertEqual(history.my_current_prices(day(0), day(0), adults=1)["prix"].tolist(), [70.0])
+        self.assertEqual(history.my_current_prices(day(0), day(0), adults=2)["prix"].tolist(), [85.0, 88.0])
+
+        # Same second as a sent price (wubook): wubook-lu must not overwrite it.
+        with at("2026-12-26 11:00:00"):
+            history.save_my_prices(self.my_nights(Aroma=[80, 90]))
+            self.assertEqual(history.save_read_prices({2: {day(0): 99.0}}), 0)
+        sent = history.my_prices(day(0), day(0))
+        self.assertEqual(sent["prix"].tolist(), [80.0])
+        self.assertEqual(sent["source"].tolist(), ["wubook"])
+        self.assertEqual(history.my_current_prices(day(0), day(0), adults=2)["prix"].tolist(), [85.0, 88.0])
 
     def test_price_query_filters_sent_latest_since_and_offer(self):
         with at("2026-12-26 08:00:00"):
@@ -204,6 +228,9 @@ class HistoryTests(unittest.TestCase):
         self.assertTrue(history.latest_prices(day(0), day(2), adults=4, sent=False).empty)
 
     def test_next_night_by_adults_picks_unseen_nearest_then_oldest(self):
+        self.assertEqual(history.next_night_by_adults(3), day(0))
+        with at("2026-12-26 09:30:00"):
+            history.save_read_prices({1: {day(0): 70.0}, 3: {day(0): 120.0}})  # wubook-lu does not count as public reading
         self.assertEqual(history.next_night_by_adults(3), day(0))
         with at("2026-12-26 10:00:00"):
             history.save_prices_by_adults(day(0), [("Aroma", 1, None)])  # no offer still counts as read

@@ -57,7 +57,7 @@ CELLS = {
 
 
 def page():
-    with theme.frame("/") as (name, sheet_key):
+    with theme.frame("/prix") as (name, sheet_key):
         PricesView(name, sheet_key)
 
 
@@ -137,27 +137,19 @@ class PricesView:
         with self.figures:
             if tonight is None:
                 return
-            _tile("Ce soir", euros(tonight["price"], 2), f"concurrents : {euros(tonight['median'])} en médiane")
-            _tile("Chambres libres ce soir", f"{number(tonight['free'])} sur {number(tonight['rooms'])}",
-                  f"occupation {percent(tonight['occupancy'])}, objectif {percent(tonight['target'])}")
-            _tile(f"Occupation, {plural(count, 'nuit')}", percent(figures["occupancy"]),
-                  f"objectif moyen {percent(figures['target'])}")
-            _tile(f"Face aux concurrents, {plural(count, 'nuit')}", percent(figures["against_market"], signed=True),
-                  "mon prix par rapport à leur médiane")
-            tile = _tile("À vérifier", plural(figures["to_check"], "nuit"), "cliquer pour les afficher")
+            theme.tile("Ce soir", euros(tonight["price"], 2), f"concurrents : {euros(tonight['median'])} en médiane")
+            theme.tile("Chambres libres ce soir", f"{number(tonight['free'])} sur {number(tonight['rooms'])}",
+                       f"occupation {percent(tonight['occupancy'])}, objectif {percent(tonight['target'])}")
+            theme.tile(f"Occupation, {plural(count, 'nuit')}", percent(figures["occupancy"]),
+                       f"objectif moyen {percent(figures['target'])}")
+            theme.tile(f"Face aux concurrents, {plural(count, 'nuit')}", percent(figures["against_market"], signed=True),
+                       "mon prix par rapport à leur médiane")
+            tile = theme.tile("À vérifier", plural(figures["to_check"], "nuit"), "cliquer pour les afficher")
             tile.classes("max-lg:col-span-2 cursor-pointer hover:border-slate-400").mark("to-check")
             tile.on("click", lambda: self.only_problems.set_value(not self.only_problems.value))
 
     async def open_night(self, night):
         await self.night.open(night)
-
-
-def _tile(label, value, note):
-    with ui.column().classes("card gap-0.5 !p-3") as tile:
-        ui.label(label).classes("muted text-xs")
-        ui.label(value).classes("text-xl font-semibold")
-        ui.label(note).classes("muted text-xs")
-    return tile
 
 
 def _row(night):
@@ -191,7 +183,7 @@ class NightDialog:
         with ui.dialog() as self.dialog, ui.card().classes("w-full !max-w-[960px] p-0"):
             self.body = ui.column().classes("w-full gap-4 p-5")
 
-    async def open(self, night):
+    async def open(self, night, note=""):
         sheet = self.view.sheet
         if sheet is None or night not in sheet.nights.index:
             return
@@ -202,7 +194,7 @@ class NightDialog:
         days = (night - sheet.today).days
         when = {0: "ce soir", 1: "demain"}.get(days, f"dans {days} jours")
         with self.body:
-            theme.dialog_header(self.dialog, full_day(night).capitalize(), " · ".join(filter(None, [when, row["event"]])))
+            theme.dialog_header(self.dialog, full_day(night).capitalize(), " · ".join(filter(None, [when, row["event"], note])))
             for problem in row["problems"]:
                 theme.notice("warning", problem)
             with ui.element("div").classes("w-full grid grid-cols-1 md:grid-cols-2 items-start gap-6"):

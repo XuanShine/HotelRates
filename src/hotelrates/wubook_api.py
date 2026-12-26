@@ -193,12 +193,17 @@ def _rpc_call(server, method, *args):
 class WubookError(RuntimeError):
     """WuBook answered, but refused the request."""
 
+    def __init__(self, message, code=None, reason=None):
+        super().__init__(message)
+        self.code = code
+        self.reason = reason
+
 
 def _checked_call(server, method, *args):
     """Content of the [code, content] reply. Any non-zero code raises WubookError."""
     code, content = _rpc_call(server, method, *args)
     if code != 0:
-        raise WubookError(f"WuBook refused {method} (code {code}): {content}")
+        raise WubookError(f"WuBook refused {method} (code {code}): {content}", code=code, reason=content)
     return content
 
 
@@ -222,6 +227,27 @@ class Wubook:
             logger.error(exception_traceback)
         _close_proxy(self.server)
         return False
+
+
+def fetch_rooms():
+    """Fetch room types from WuBook (read-only, max 240 calls per day).
+
+    https://tdocs.wubook.net/wired/rooms.html
+    """
+    with Wubook() as (server, token):
+        return _checked_call(server, "fetch_rooms", token, lcode)
+
+
+def fetch_prices(dfrom, dto, rooms, pid=0):
+    """Fetch daily prices for `rooms` from `dfrom` to `dto` (dd/mm/yyyy), read-only.
+
+    Returns {room id (str): [one price per day]}.
+    https://tdocs.wubook.net/wired/prices.html
+    """
+    with Wubook() as (server, token):
+        return _checked_call(
+            server, "fetch_plan_prices", token, lcode, pid, dfrom, dto, [int(room) for room in rooms]
+        )
 
 
 def get_avail(dfrom, dto):

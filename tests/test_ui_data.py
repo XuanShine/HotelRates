@@ -399,6 +399,80 @@ class EvolutionTests(unittest.TestCase):
         self.assertEqual(periods["30 prochaines nuits"], (day(0), day(29)))
         self.assertEqual((pd.Timestamp("2027-05-12") - data.A_YEAR).day_name(), "Wednesday")
 
+    def test_compare(self):
+        # Empty frame -> empty DataFrame with COMPARE_COLUMNS.
+        empty = data.compare(pd.DataFrame(columns=["releve_le", "nuit", "hotel", "prix", "source", "adulte"]))
+        self.assertTrue(empty.empty)
+        self.assertEqual(list(empty.columns), data.COMPARE_COLUMNS)
+
+        readings = pd.DataFrame([
+            # Start before cutoff, no offer in the middle, final reading after cutoff.
+            {"releve_le": pd.Timestamp("2026-12-01 08:00:00"), "nuit": day(0), "hotel": "LaPoste", "prix": 70.0, "source": "xotelo", "adulte": 2},
+            {"releve_le": pd.Timestamp("2026-12-05 08:00:00"), "nuit": day(0), "hotel": "LaPoste", "prix": 75.0, "source": "agoda", "adulte": 2},
+            {"releve_le": pd.Timestamp("2026-12-07 08:00:00"), "nuit": day(0), "hotel": "LaPoste", "prix": None, "source": "xotelo", "adulte": 2},
+            {"releve_le": pd.Timestamp("2026-12-10 08:00:00"), "nuit": day(0), "hotel": "LaPoste", "prix": 90.0, "source": "xotelo", "adulte": 2},
+            # Only readings after cutoff, starting with a no-offer (must be skipped as start).
+            {"releve_le": pd.Timestamp("2026-12-07 08:00:00"), "nuit": day(0), "hotel": "Casabella", "prix": None, "source": "xotelo", "adulte": 2},
+            {"releve_le": pd.Timestamp("2026-12-08 08:00:00"), "nuit": day(0), "hotel": "Casabella", "prix": 80.0, "source": "xotelo", "adulte": 2},
+            {"releve_le": pd.Timestamp("2026-12-10 08:00:00"), "nuit": day(0), "hotel": "Casabella", "prix": 92.0, "source": "agoda", "adulte": 2},
+            # Last reading is no offer -> prix & change NaN, before still kept.
+            {"releve_le": pd.Timestamp("2026-12-04 08:00:00"), "nuit": day(0), "hotel": "IbisCannes", "prix": 60.0, "source": "xotelo", "adulte": 2},
+            {"releve_le": pd.Timestamp("2026-12-10 08:00:00"), "nuit": day(0), "hotel": "IbisCannes", "prix": None, "source": "xotelo", "adulte": 2},
+            # Only no-offer readings.
+            {"releve_le": pd.Timestamp("2026-12-10 08:00:00"), "nuit": day(0), "hotel": "IbisMouans", "prix": None, "source": "xotelo", "adulte": 2},
+        ])
+
+        cmp_since = data.compare(readings, since=pd.Timestamp("2026-12-06 00:00:00")).set_index("hotel")
+        self.assertEqual((cmp_since.loc["LaPoste", "prix"], cmp_since.loc["LaPoste", "before"], cmp_since.loc["LaPoste", "change"]), (90.0, 75.0, 15.0))
+        self.assertEqual(cmp_since.loc["LaPoste", "before_source"], "agoda")
+        self.assertEqual((cmp_since.loc["Casabella", "prix"], cmp_since.loc["Casabella", "before"], cmp_since.loc["Casabella", "change"]), (92.0, 80.0, 12.0))
+        self.assertTrue(pd.isna(cmp_since.loc["IbisCannes", "prix"]))
+        self.assertEqual(cmp_since.loc["IbisCannes", "before"], 60.0)
+        self.assertTrue(pd.isna(cmp_since.loc["IbisCannes", "change"]))
+        self.assertTrue(pd.isna(cmp_since.loc["IbisMouans", "before"]))
+        self.assertTrue(pd.isna(cmp_since.loc["IbisMouans", "change"]))
+
+        # since=None ("Tous") starts at the first priced reading.
+        cmp_all = data.compare(readings, since=None).set_index("hotel")
+        self.assertEqual((cmp_all.loc["LaPoste", "before"], cmp_all.loc["LaPoste", "change"]), (70.0, 20.0))
+        self.assertEqual((cmp_all.loc["Casabella", "before"], cmp_all.loc["Casabella", "change"]), (80.0, 12.0))
+
+        # All no-offer frame -> no crash, all before/change NaN.
+        only_none = readings[readings["hotel"] == "IbisMouans"]
+        cmp_none = data.compare(only_none, since=pd.Timestamp("2026-12-06 00:00:00"))
+        self.assertEqual(len(cmp_none), 1)
+        self.assertTrue(pd.isna(cmp_none.loc[0, "before"]))
+        self.assertTrue(pd.isna(cmp_none.loc[0, "change"]))
+
+    def test_calculated_prices(self):
+        with use_worksheets(simple_feuille1()):
+            sheet = data.Sheet(sheets.load_df("key"))
+
+        # 2 adults: identical to sheet.price_with_rule for every night, including "non" -> None.
+        calc_2 = data.calculated_prices(sheet, 2, pd.DataFrame())
+        self.assertEqual(
+            calc_2,
+            {n: sheet.price_with_rule(n, rule) for n, rule in sheet.nights["rule"].items()},
+        )
+        self.assertIsNone(calc_2[day(4)])  # rule "non" -> None
+
+        # 3 adults: uses 3-adult competitor readings only; unseen nights omitted; "non" -> None.
+        rows = []
+        for idx, comp in enumerate(COMPETITORS):
+            rows.append({"releve_le": pd.Timestamp("2026-12-20 08:00:00"), "nuit": day(0), "hotel": comp, "prix": 120.0 + 10 * idx, "source": "xotelo", "adulte": 3})
+            rows.append({"releve_le": pd.Timestamp("2026-12-20 08:00:00"), "nuit": day(4), "hotel": comp, "prix": 150.0, "source": "xotelo", "adulte": 3})
+        # Non-competitor and wubook-lu must be ignored.
+        rows.append({"releve_le": pd.Timestamp("2026-12-20 08:00:00"), "nuit": day(1), "hotel": "EspritDAzur", "prix": 100.0, "source": "xotelo", "adulte": 3})
+        rows.append({"releve_le": pd.Timestamp("2026-12-20 08:00:00"), "nuit": day(1), "hotel": "Aroma", "prix": 100.0, "source": "wubook-lu", "adulte": 3})
+        readings = pd.DataFrame(rows)
+
+        calc_3 = data.calculated_prices(sheet, 3, readings)
+        self.assertEqual(set(calc_3), {day(0), day(4)})  # day(1), day(2), day(5), day(100) never read for competitors
+        self.assertIsNone(calc_3[day(4)])  # rule "non" -> None
+        expected_day0 = sheet.price_with_rule(day(0), sheet.nights.loc[day(0), "rule"], [120.0 + 10 * i for i in range(len(COMPETITORS))])
+        self.assertEqual(calc_3[day(0)], expected_day0)
+        self.assertNotEqual(calc_3[day(0)], calc_2[day(0)])
+
 
 class ChartTests(unittest.TestCase):
     def nights(self, count, **columns):

@@ -15,7 +15,7 @@ from sqlmodel import select
 
 from .database import my_hotel, open_session, open_to_read
 from .limits import outliers, price_bounds
-from .models import EtatNuit, PrixHotel, WUBOOK
+from .models import EtatNuit, MY_SOURCES, PrixHotel, WUBOOK, WUBOOK_READ
 from .paths import db_path
 
 
@@ -40,16 +40,20 @@ def _moment(value):
 never_blocks = logger.catch(message="Historique non enregistré")
 
 
-def _save(prices=(), nights=()):
+def _save(prices=(), nights=(), keep=False):
     """Enregistre des lignes de PrixHotel et d'EtatNuit : tout est enregistré, ou rien. Renvoie le nombre de lignes."""
     tables = [(model, list(rows)) for model, rows in ((PrixHotel, prices), (EtatNuit, nights)) if rows]
     if not tables:
         return 0
+    # La source n'est pas dans la clé ; un prix lu dans la même seconde ne doit pas remplacer
+    # un prix envoyé, et il sera relu au passage suivant.
+    prefix = "OR IGNORE" if keep else "OR REPLACE"
+    saved = 0
     with open_session() as session:
         connection = session.connection()
         for model, rows in tables:
-            connection.execute(insert(model).prefix_with("OR REPLACE"), rows)
-    return sum(len(rows) for _, rows in tables)
+            saved += connection.execute(insert(model).prefix_with(prefix), rows).rowcount
+    return saved
 
 
 def _price_row(read_at, night, hotel, price, source, adults=2):
@@ -115,7 +119,7 @@ def save_sheet_prices(df, hotels):
     with open_to_read() as connection:
         statement = (
             select(PrixHotel.nuit, PrixHotel.hotel)
-            .where(PrixHotel.adulte == 2, PrixHotel.source != WUBOOK)
+            .where(PrixHotel.adulte == 2, PrixHotel.source.not_in(MY_SOURCES))
             .distinct()
         )
         known = {(night, hotel) for night, hotel in connection.execute(statement)}
@@ -187,6 +191,32 @@ def save_my_prices(df):
     )
 
 
+@never_blocks
+def save_read_prices(prices):
+    """Enregistre mes prix lus dans WuBook (`internetPrice.read_my_prices`) qui ont changé."""
+    if not any(prices.values()):
+        return 0
+    hotel = my_hotel().short
+    with open_to_read() as connection:
+        last_price = {
+            (adults, night): price
+            for adults, night, price, _ in connection.execute(
+                select(PrixHotel.adulte, PrixHotel.nuit, PrixHotel.prix, func.max(PrixHotel.releve_le))
+                .where(PrixHotel.hotel == hotel, PrixHotel.source == WUBOOK_READ)
+                .group_by(PrixHotel.adulte, PrixHotel.nuit)
+            )
+        }
+    read_at = _now()
+    rows = []
+    for adults, per_night in prices.items():
+        adults = int(adults)
+        for night, price in per_night.items():
+            day = _day(night)
+            if float(price) != last_price.get((adults, day)):
+                rows.append(_price_row(read_at, day, hotel, price, WUBOOK_READ, adults))
+    return _save(prices=rows, keep=True)
+
+
 def add_prices(rows):
     """Ajoute des lignes de PrixHotel sans remplacement : un doublon lève IntegrityError et rien n'est enregistré."""
     rows = list(rows)
@@ -211,16 +241,19 @@ def price_query(
 ):
     """Requête sur PrixHotel, commune à l'API et aux pages. Les colonnes sont celles du modèle.
 
-    `sent` : True pour mes prix envoyés à WuBook, False pour les prix publics, None pour les deux.
+    `sent` : True pour mes prix envoyés à WuBook, False pour les prix publics (ni envoyés ni lus dans WuBook), None pour tous.
     `offer` : True pour les relevés avec un prix, False pour ceux sans offre, None pour les deux.
-    `latest` : seulement le dernier relevé de chaque nuit, hôtel et nombre d'adultes ; mon prix envoyé et mon prix public à part.
+    `latest` : seulement le dernier relevé de chaque nuit, hôtel et nombre d'adultes ; mon prix envoyé, mon prix lu dans WuBook et mon prix public à part.
     """
     if latest:
         # Avec un seul MAX, SQLite prend les autres colonnes sur la même ligne.
         statement = select(
             func.max(PrixHotel.releve_le).label("releve_le"),
             PrixHotel.nuit, PrixHotel.hotel, PrixHotel.prix, PrixHotel.source, PrixHotel.adulte,
-        ).group_by(PrixHotel.nuit, PrixHotel.hotel, PrixHotel.adulte, PrixHotel.source == WUBOOK)
+        ).group_by(
+            PrixHotel.nuit, PrixHotel.hotel, PrixHotel.adulte,
+            PrixHotel.source == WUBOOK, PrixHotel.source == WUBOOK_READ,
+        )
     else:
         statement = select(PrixHotel)
 
@@ -237,7 +270,7 @@ def price_query(
     if sent is True:
         statement = statement.where(PrixHotel.source == WUBOOK)
     elif sent is False:
-        statement = statement.where(PrixHotel.source != WUBOOK)
+        statement = statement.where(PrixHotel.source.not_in(MY_SOURCES))
     if since is not None:
         statement = statement.where(PrixHotel.releve_le >= _moment(since))
 
@@ -292,6 +325,11 @@ def my_prices(first=None, last=None):
     return _frame(price_query(first=first, last=last, hotel=my_hotel().short, adults=2, sent=True))
 
 
+def my_current_prices(first=None, last=None, adults=2):
+    """Mes prix lus dans WuBook, du plus ancien au plus récent."""
+    return _frame(price_query(first=first, last=last, hotel=my_hotel().short, adults=adults, source=WUBOOK_READ))
+
+
 def latest_prices(first, last=None, adults=2, sent=None, offer=None):
     """Dernier relevé de chaque nuit et chaque hôtel."""
     return _frame(price_query(first=first, last=last, adults=adults, sent=sent, offer=offer, latest=True))
@@ -314,7 +352,11 @@ def next_night_by_adults(days):
     with open_to_read() as connection:
         statement = (
             select(PrixHotel.nuit, func.max(PrixHotel.releve_le))
-            .where(PrixHotel.adulte != 2, PrixHotel.nuit.between(_day(nights[0]), _day(nights[-1])))
+            .where(
+                PrixHotel.adulte != 2,
+                PrixHotel.source.not_in(MY_SOURCES),
+                PrixHotel.nuit.between(_day(nights[0]), _day(nights[-1])),
+            )
             .group_by(PrixHotel.nuit)
         )
         last = dict(connection.execute(statement).all())

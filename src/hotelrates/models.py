@@ -5,8 +5,10 @@ Attention : ajouter un champ à un modèle ne l'ajoute pas à une table déjà c
 """
 from sqlmodel import CheckConstraint, Field, PrimaryKeyConstraint, SQLModel
 
-ADULTS = (1, 2, 3, 4)  # nombres d'adultes relevés, une page de l'interface chacun
-WUBOOK = "wubook"  # source de mon prix envoyé à WuBook, pour 2 adultes. Les autres sources donnent des prix publics
+ADULTS = (1, 2, 3, 4)  # nombres d'adultes relevés, un onglet du Dashboard chacun
+WUBOOK = "wubook"  # source de mon prix envoyé à WuBook, pour 2 adultes
+WUBOOK_READ = "wubook-lu"  # source de mon prix lu dans WuBook, pour 1 à 4 adultes, dans les types de chambres choisis page « Synchro WuBook »
+MY_SOURCES = (WUBOOK, WUBOOK_READ)  # les autres sources donnent des prix publics
 
 
 class PrixHotel(SQLModel, table=True):
@@ -19,7 +21,7 @@ class PrixHotel(SQLModel, table=True):
     nuit: str = Field(primary_key=True)  # 2027-05-12
     hotel: str = Field(primary_key=True)  # Hotel.short
     prix: float | None = None  # euros. Vide : aucune offre à ce relevé, hôtel complet ou fermé
-    source: str  # wubook, direct, xotelo, agoda, trip, ou sheet (repris du Google Sheet)
+    source: str  # wubook, wubook-lu, direct, xotelo, agoda, trip, ou sheet (repris du Google Sheet)
     adulte: int = Field(primary_key=True)
 
 
@@ -86,3 +88,22 @@ class Settings(SQLModel, table=True):
     minutes_calcul: int = 10  # entre deux calculs de mes prix, envoyés à WuBook
     prix_min: float = 45  # ce qui part vers WuBook est toujours entre ces deux prix, en euros
     prix_max: float = 600
+
+
+class TypeChambre(SQLModel, table=True):
+    """Un type de chambre de WuBook, téléchargé depuis la page « Synchro WuBook »."""
+
+    __table_args__ = (
+        CheckConstraint("synchro_adulte BETWEEN 1 AND 4", name="synchro_de_1_a_4_adultes"),
+    )
+
+    id: int = Field(primary_key=True)  # identifiant WuBook
+    nom: str
+    code: str  # nom court dans WuBook
+    personnes: int  # enfants compris
+    adultes: int
+    enfants: int = 0
+    parent: int | None = None  # chambre dont elle partage les disponibilités ; vide : chambre réelle
+    prix_lie: int | None = None  # chambre dont elle suit le prix : WuBook ignore les prix qu'on lui envoie
+    synchro_adulte: int | None = None  # 1 à 4 : mon prix pour ce nombre d'adultes est lu dans cette chambre ; vide : pas choisi. Rien n'y est envoyé
+    telecharge_le: str  # 2026-12-26 15:30:00

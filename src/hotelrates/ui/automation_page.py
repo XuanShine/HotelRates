@@ -9,6 +9,7 @@ from .formats import ago
 # Tâches de scheduler : nom dans le journal, titre, fréquence. Les {champs} sont ceux de models.Settings.
 JOBS = (
     ("yield_revenue", "Calculer les prix et les envoyer à WuBook", "toutes les {minutes_calcul} minutes"),
+    ("read_my_prices", "Lire mes prix dans WuBook", "toutes les {minutes_calcul} minutes"),
     ("update_random_price", "Relever un prix au hasard sur les {jours_suivis} prochaines nuits", "toutes les {minutes_releve} minutes"),
     ("fill_one_missing_price_random", "Relever un prix manquant", "toutes les {minutes_prix_manquant} minutes environ"),
     ("update_prices_by_adults", "Relever une nuit pour 1 à 4 adultes", "toutes les {minutes_adultes} minutes"),

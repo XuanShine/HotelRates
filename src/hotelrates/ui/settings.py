@@ -1,13 +1,14 @@
 """Ce que les pages Paramètres contrôlent et enregistrent dans la base, sans rien qui dépende de NiceGUI."""
 import re
 import unicodedata
+from datetime import datetime
 
 from sqlalchemy.exc import DBAPIError
 from sqlmodel import select
 
-from .. import history
+from .. import history, wubook_api
 from ..database import open_session
-from ..models import Hotel, Settings
+from ..models import ADULTS, Hotel, Settings, TypeChambre
 from . import data
 from .formats import number, plural
 
@@ -180,3 +181,65 @@ def rereading(hotels, nights, minutes):
     if hours < 48:
         return f"toutes les {plural(max(1, round(hours)), 'heure')}"
     return f"tous les {plural(round(hours / 24), 'jour')}"
+
+
+# --- Types de chambres WuBook ---
+
+def download_rooms():
+    """Télécharge les types de chambres depuis WuBook, met la table à jour et renvoie leur nombre."""
+    if not str(wubook_api.token or "").strip() or not str(wubook_api.lcode or "").strip():
+        raise Refused(
+            "Identifiants WuBook absents : ajouter WUBOOK_TOKEN et WUBOOK_LCODE au fichier .env, puis relancer l'interface"
+        )
+    try:
+        raw = wubook_api.fetch_rooms()
+    except wubook_api.WubookError as error:
+        if error.code == -1:
+            raise Refused(
+                "WuBook refuse ces identifiants : vérifier WUBOOK_TOKEN et WUBOOK_LCODE dans le fichier .env"
+            ) from error
+        raise Refused(f"WuBook a répondu : {error.reason} (code {error.code})") from error
+    except Exception as error:
+        if wubook_api._is_transient(error):
+            raise Refused("WuBook est injoignable : réessayer dans quelques minutes") from error
+        raise
+    if not raw:
+        raise Refused("WuBook n'a renvoyé aucun type de chambre : la liste n'a pas changé")
+
+    now = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+    incoming = {}
+    for room in raw:
+        room_id = int(room["id"])
+        personnes = int(room["occupancy"])
+        incoming[room_id] = {
+            "nom": str(room["name"]),
+            "code": str(room.get("shortname") or ""),
+            "personnes": personnes,
+            "adultes": int(room["men"]) if room.get("men") is not None else personnes,
+            "enfants": int(room.get("children") or 0),
+            "parent": int(room.get("subroom") or 0) or None,
+            "prix_lie": int(room.get("anchorate") or 0) or None,
+            "telecharge_le": now,
+        }
+    with open_session() as session:
+        existing = {room.id: room for room in session.exec(select(TypeChambre)).all()}
+        for room_id, room in existing.items():
+            if room_id in incoming:
+                room.sqlmodel_update(incoming[room_id])
+            else:
+                session.delete(room)
+        for room_id, values in incoming.items():
+            if room_id not in existing:
+                session.add(TypeChambre(id=room_id, **values))
+    return len(incoming)
+
+
+def save_room_adults(room_id, adults):
+    """Enregistre le choix « Synchro adulte » (1 à 4, ou vide) d'un type de chambre."""
+    if adults is not None and (isinstance(adults, bool) or not isinstance(adults, int) or adults not in ADULTS):
+        raise Refused("Nombre entier entre 1 et 4 attendu")
+    with open_session() as session:
+        room = session.get(TypeChambre, room_id)
+        if room is None:
+            raise Refused("Ce type de chambre n'est plus dans la liste")
+        room.synchro_adulte = adults

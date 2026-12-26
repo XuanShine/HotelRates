@@ -84,6 +84,9 @@ class FakeWorksheet:
     def add_cols(self, count):
         pass
 
+    def resize(self, rows=None, cols=None):
+        pass
+
     def update_cell(self, row, col, value):
         line = self.grid[row - 1]
         line += [""] * (col - len(line))
@@ -120,6 +123,20 @@ class FakeWubook:
         self.prices = {}  # {(room, date): price}
         self.updates = []  # (room, first date, prices) of every update
         self.refusals = {}  # {method: [code, message]}
+        self.rooms = [
+            {
+                "id": 329039, "name": "Double économique", "shortname": "2C",
+                "occupancy": 2, "men": 2, "children": 0, "subroom": 0, "anchorate": 0,
+            },
+            {
+                "id": 405127, "name": "Single économique", "shortname": "sstd",
+                "occupancy": 1, "men": 1, "children": 0, "subroom": 329039, "anchorate": 329039,
+            },
+            {
+                "id": 469743, "name": "Familiale", "shortname": "fblc",
+                "occupancy": 3, "men": 2, "children": 1, "subroom": 0,
+            },
+        ]
 
     def __enter__(self):
         self._server = SimpleXMLRPCServer(("127.0.0.1", 0), logRequests=False)
@@ -147,6 +164,9 @@ class FakeWubook:
         if params[0] != "the-token":
             return [-1, "Wrong token"]
         return self.refusals.get(method) or [0, getattr(self, method)(*params)]
+
+    def fetch_rooms(self, token, lcode):
+        return self.rooms
 
     def fetch_rooms_values(self, token, lcode, dfrom, dto):
         free = {"329039": self.free_rooms}

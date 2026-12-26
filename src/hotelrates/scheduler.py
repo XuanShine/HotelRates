@@ -122,6 +122,14 @@ def schedule_update_prices_by_adults(days):
 
 
 @catch_exceptions
+def schedule_read_my_prices(days):
+    logger.info(f"read_my_prices... (days:{days})")
+    count = history.save_read_prices(internetPrice.read_my_prices(days))
+    logger.info(f"{count} price change(s) read from WuBook")
+    logger.info("read_my_prices... DONE")
+
+
+@catch_exceptions
 def yield_revenue(sheet_key):
     # TODO
     logger.info(f"yield_revenue... (key: {sheet_key})")
@@ -172,6 +180,7 @@ def watch_config(sheet_key, data_client):
             schedule_find_price_today(sheet_key)
         if data_client.get("calcul") and data_client.get("channelManager") and data_client.get("dispo"):    
             yield_revenue(sheet_key)
+            schedule_read_my_prices(read_settings().jours_suivis)
             
         config.reset_update_go(config_data)
         config.export_config(sheet_key, config_data)
@@ -212,6 +221,10 @@ def watch_settings():
             ).tag(ADJUSTABLE)
         if data_client.get("calcul") and data_client.get("channelManager") and data_client.get("dispo"):
             schedule.every(settings.minutes_calcul).minutes.do(yield_revenue, key).tag(ADJUSTABLE)
+    if any(data_client.get("channelManager") for data_client in clients.values()):
+        schedule.every(settings.minutes_calcul).minutes.do(
+            schedule_read_my_prices, settings.jours_suivis
+        ).tag(ADJUSTABLE)
     if any(data_client.get("veille") for data_client in clients.values()):
         schedule.every(settings.minutes_adultes).minutes.do(
             schedule_update_prices_by_adults, settings.jours_suivis

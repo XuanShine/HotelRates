@@ -14,8 +14,7 @@ from nicegui import app, ui
 
 from .. import api
 from ..database import fill_database
-from ..models import ADULTS
-from . import adults_page, auth, automation_page, history_page, prices_page, settings_page, theme
+from . import analysis_page, auth, automation_page, dashboard_page, history_page, prices_page, settings_page, strips_page, theme
 
 
 def main():
@@ -27,13 +26,15 @@ def main():
     app.add_middleware(auth.PasswordMiddleware)
     app.mount("/api", api.api)
     ui.page("/login")(auth.page)
-    ui.page("/")(prices_page.page)
-    for adults in ADULTS:
-        ui.page(f"/adultes/{adults}")(adults_page.page_for(adults))
+    ui.page("/")(dashboard_page.page)
+    ui.page("/analyse")(analysis_page.page)
+    ui.page("/dashboard-3")(strips_page.page)
+    ui.page("/prix")(prices_page.page)
     ui.page("/historique")(history_page.page)
     ui.page("/automate")(automation_page.page)
     ui.page("/parametres/hotel")(settings_page.my_hotel_page)
     ui.page("/parametres/hotels")(settings_page.hotels_page)
+    ui.page("/parametres/wubook")(settings_page.wubook_page)
     ui.page("/parametres/reglages")(settings_page.other_settings_page)
     ui.run(
         host=os.getenv("UI_HOST", "127.0.0.1"),

@@ -1,12 +1,15 @@
-"""Pages Paramètres : mon hôtel, la liste des hôtels, et les réglages de l'automate."""
+"""Pages Paramètres : mon hôtel, la liste des hôtels, la synchro WuBook, et les réglages de l'automate."""
+from datetime import datetime
+
 from nicegui import run, ui
 
-from ..database import followed, my_hotel, read_hotels, read_settings
-from ..models import Hotel
+from ..database import followed, my_hotel, read_hotels, read_rooms, read_settings
+from ..models import ADULTS, Hotel
 from . import data, settings, theme
 from .formats import MISSING, number, plural
 
 STARS = {0: "Non classé", 1: "1 étoile"} | {count: f"{count} étoiles" for count in range(2, 6)}
+ADULT_CHOICES = {count: f"{count} adulte{'s' if count > 1 else ''}" for count in ADULTS}
 ROLES = {  # texte, fond et couleur
     "mine": ("Mon hôtel", "#e4eef1", "#1f4e5f"),
     "competitor": ("Concurrent", *theme.LEVELS["ok"][:2]),
@@ -190,6 +193,111 @@ class HotelsView:
         ui.notify(f"{hotel.name} retiré", type="positive")
         self.dialog.close()
         self.show()
+
+
+# --- Synchro WuBook ---
+
+def wubook_page():
+    with theme.frame("/parametres/wubook"):
+        WubookView()
+
+
+def _room_detail(room, names):
+    people = f"{room.personnes} personne{'s' if room.personnes > 1 else ''}"
+    if room.enfants:
+        people += f", dont {room.enfants} enfant{'s' if room.enfants > 1 else ''}"
+    parts = [part for part in (room.code, people) if part]
+    if room.parent is not None:
+        parts.append(f"virtuelle, liée à {names.get(room.parent, f'n° {room.parent}')}")
+    if room.prix_lie is not None:
+        parts.append(f"suit le prix de {names.get(room.prix_lie, f'n° {room.prix_lie}')}")
+    return " · ".join(parts)
+
+
+class WubookView:
+    def __init__(self):
+        self._downloading = False
+        self._saved = {}
+        with ui.row().classes("w-full items-center gap-x-4 gap-y-2"):
+            ui.label("Synchro WuBook").classes("text-xl font-semibold")
+            self.count = ui.label().classes("muted")
+            ui.space()
+            self.download_button = ui.button(
+                "Télécharger les types de chambres", icon="cloud_download", on_click=self.download,
+            ).props("unelevated dense no-caps").classes("px-3")
+        self.body = ui.column().classes("w-full")
+        self.show()
+
+    def show(self):
+        rooms = read_rooms()
+        self._saved = {room.id: room.synchro_adulte for room in rooms}
+        self.body.clear()
+        if not rooms:
+            self.count.text = ""
+            with self.body:
+                theme.notice(
+                    "unknown",
+                    "Aucun type de chambre pour l'instant",
+                    "Le bouton « Télécharger les types de chambres » les lit dans WuBook. Il n'y change rien.",
+                )
+            return
+
+        downloaded = datetime.strptime(max(room.telecharge_le for room in rooms), "%Y-%m-%d %H:%M:%S")
+        self.count.text = (
+            f"{plural(len(rooms), 'type de chambre', 'types de chambres')}, "
+            f"téléchargé{'s' if len(rooms) > 1 else ''} le {downloaded:%d/%m/%Y à %H:%M}"
+        )
+        names = {room.id: room.nom for room in rooms}
+        with self.body, ui.column().classes("card gap-3"):
+            ui.label(
+                "Synchro adulte : le nombre d'adultes dont le prix est lu dans ce type de chambre, "
+                "pour la colonne « Prix actuel » du Dashboard. Si plusieurs types ont le même nombre, "
+                "le moins cher est affiché. Ce choix n'envoie rien à WuBook."
+            ).classes("muted")
+            with ui.column().classes("w-full gap-0 divide-y divide-slate-200"):
+                for room in rooms:
+                    with ui.element("div").classes("w-full grid grid-cols-[minmax(0,1fr)_172px] sm:grid-cols-[minmax(0,1fr)_200px] items-center gap-x-3 py-2"):
+                        with ui.column().classes("gap-0.5 min-w-0" + (" pl-4" if room.parent is not None else "")):
+                            ui.label(room.nom).classes("font-medium break-words")
+                            ui.label(_room_detail(room, names)).classes("muted text-xs break-words")
+                        field = ui.select(
+                            ADULT_CHOICES, label="Synchro adulte", value=room.synchro_adulte, clearable=True,
+                        ).props("outlined dense").classes("w-full").mark(f"synchro-{room.id}")
+                        field.on_value_change(
+                            lambda event, room=room, field=field: self.save_room(room, field, event.value)
+                        )
+
+    async def download(self):
+        if self._downloading:
+            return
+        self._downloading = True
+        self.download_button.props("loading")
+        try:
+            count = await run.io_bound(settings.download_rooms)
+        except Exception as error:
+            ui.notify(f"Non téléchargé. {settings.explain(error)}.", type="negative", multi_line=True)
+            return
+        finally:
+            self._downloading = False
+            self.download_button.props(remove="loading")
+        ui.notify(
+            f"{plural(count, 'type de chambre', 'types de chambres')} téléchargé{'s' if count > 1 else ''}",
+            type="positive",
+        )
+        self.show()
+
+    async def save_room(self, room, field, value):
+        previous = self._saved.get(room.id)
+        if value == previous:
+            return
+        try:
+            await run.io_bound(settings.save_room_adults, room.id, value)
+        except Exception as error:
+            ui.notify(f"Non enregistré. {settings.explain(error)}.", type="negative", multi_line=True)
+            field.value = previous
+            return
+        self._saved[room.id] = value
+        ui.notify(f"{room.nom} : {ADULT_CHOICES.get(value, 'aucun')}", type="positive")
 
 
 # --- Autres paramètres ---

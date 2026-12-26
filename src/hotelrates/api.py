@@ -11,9 +11,9 @@ from pydantic import BaseModel, Field, field_validator
 from sqlalchemy.exc import IntegrityError
 
 from . import history
-from .database import read_hotels
+from .database import read_hotels, read_rooms
 from .limits import MAX_COMPETITOR_PRICE
-from .models import Hotel, PrixHotel, WUBOOK
+from .models import Hotel, MY_SOURCES, PrixHotel, TypeChambre
 
 FIRST_DATE = date(2020, 1, 1)
 
@@ -59,7 +59,7 @@ class NouveauPrix(BaseModel):
     source: str = Field(
         ...,
         pattern=r"^[a-z0-9-]{2,20}$",
-        description="Origine du relevé (2 à 20 lettres minuscules, chiffres ou tirets ; « wubook » est réservée à l'automate)",
+        description="Origine du relevé (2 à 20 lettres minuscules, chiffres ou tirets ; « wubook » et « wubook-lu » sont réservées à l'automate)",
     )
     adulte: int = Field(default=2, ge=1, le=4, description="Nombre d'adultes (1 à 4, 2 par défaut)")
     releve_le: datetime | None = Field(
@@ -78,8 +78,8 @@ class NouveauPrix(BaseModel):
     @field_validator("source")
     @classmethod
     def refuse_wubook(cls, value: str) -> str:
-        if value == WUBOOK:
-            raise ValueError(f"La source « {WUBOOK} » est réservée à l'automate")
+        if value in MY_SOURCES:
+            raise ValueError(f"La source « {value} » est réservée à l'automate")
         return value
 
     @field_validator("releve_le")
@@ -107,7 +107,7 @@ def list_prices(
     nuit_max: date | None = Query(default=None, description="Dernière nuit comprise (AAAA-MM-JJ)"),
     hotel: str | None = Query(default=None, description="Nom court de l'hôtel (`Hotel.short`)"),
     adulte: int | None = Query(default=None, ge=1, le=4, description="Nombre d'adultes (1 à 4)"),
-    source: str | None = Query(default=None, description="Origine du relevé (`wubook`, `xotelo`, `agoda`, …)"),
+    source: str | None = Query(default=None, description="Origine du relevé (`wubook`, `wubook-lu`, `xotelo`, `agoda`, …)"),
     releve_min: datetime | None = Query(default=None, description="Relevés à partir de cette date/heure"),
     offre: bool | None = Query(
         default=None,
@@ -130,13 +130,13 @@ def latest_prices(
     nuit_max: date | None = Query(default=None, description="Dernière nuit comprise (AAAA-MM-JJ)"),
     hotel: str | None = Query(default=None, description="Nom court de l'hôtel (`Hotel.short`)"),
     adulte: int | None = Query(default=None, ge=1, le=4, description="Nombre d'adultes (1 à 4)"),
-    source: str | None = Query(default=None, description="Origine du relevé (`wubook`, `xotelo`, `agoda`, …)"),
+    source: str | None = Query(default=None, description="Origine du relevé (`wubook`, `wubook-lu`, `xotelo`, `agoda`, …)"),
     offre: bool | None = Query(
         default=None,
         description="true : seulement les hôtels avec un prix au dernier relevé ; false : seulement ceux sans offre ; absent : les deux",
     ),
 ):
-    """Dernier relevé connu pour chaque nuit, hôtel et nombre d'adultes (mon prix envoyé et mon prix public à part)."""
+    """Dernier relevé connu pour chaque nuit, hôtel et nombre d'adultes (mon prix envoyé, mon prix lu dans WuBook et mon prix public à part)."""
     return history.find_prices(
         first=nuit_min or date.today(), last=nuit_max, hotel=hotel, adults=adulte, source=source,
         offer=offre, latest=True,
@@ -183,3 +183,9 @@ def add_prices(
 def list_hotels():
     """Liste des hôtels configurés (mon hôtel, concurrents et hôtels seulement suivis)."""
     return read_hotels()
+
+
+@api.get("/chambres", response_model=list[TypeChambre], summary="Types de chambres", tags=["Chambres"])
+def list_rooms():
+    """Types de chambres WuBook du dernier téléchargement, sans appeler WuBook."""
+    return read_rooms()

@@ -17,13 +17,35 @@ from loguru import logger
 
 from .. import history, journal, price
 from ..adapters import sheets
-from ..database import followed, my_hotel, read_settings
+from ..database import competitors, followed, my_hotel, read_settings
 from ..limits import outliers, price_bounds
-from ..models import WUBOOK
+from ..models import MY_SOURCES, WUBOOK
 from .formats import FULL_MONTHS, NBSP, ago, cents, euros, number
 
 CACHE_SECONDS = 60  # une lecture du Sheet coûte 3 des 60 requêtes par minute permises par Google
 OWN_COLUMNS = ("Evenement", "maj", "Dispo", "Libre", "Aroma", "ecart_TO")
+PERIODS = {
+    "12h": pd.Timedelta(hours=12),
+    "1j": pd.Timedelta(days=1),
+    "4j": pd.Timedelta(days=4),
+    "1s": pd.Timedelta(days=7),
+    "2s": pd.Timedelta(days=14),
+    "1m": pd.Timedelta(days=30),
+    "Tous": None,
+}
+PERIOD_LABELS = {
+    "12h": "12 heures",
+    "1j": "1 jour",
+    "4j": "4 jours",
+    "1s": "1 semaine",
+    "2s": "2 semaines",
+    "1m": "1 mois",
+    "Tous": "le premier relevé",
+}
+COMPARE_COLUMNS = [
+    "nuit", "hotel", "prix", "releve_le", "source",
+    "before", "before_at", "before_source", "change",
+]
 
 _lock = threading.Lock()
 _sheets = {}  # {clé du Sheet: (heure de lecture, Sheet)}
@@ -143,7 +165,7 @@ class Sheet:
         sheet_competitors = df[[column for column in df if column in hotels]].apply(pd.to_numeric, errors="coerce")
         self.competitors = sheet_competitors
         if latest is not None and not latest.empty:
-            public = latest[latest["source"] != WUBOOK].drop_duplicates(["nuit", "hotel"], keep="last")
+            public = latest[~latest["source"].isin(MY_SOURCES)].drop_duplicates(["nuit", "hotel"], keep="last")
             if not public.empty:
                 # Un relevé sans offre (prix NaN) l'emporte aussi sur l'ancien prix du Sheet.
                 known = (
@@ -204,11 +226,12 @@ class Sheet:
         nights["problems"] = [_problems(night, self.highest) for night in nights.itertuples()]
         return nights
 
-    def price_with_rule(self, night, maj):
+    def price_with_rule(self, night, maj, market=None):
         """Prix que WuBook recevra pour cette nuit avec cette règle. None : prix laissé tel quel."""
         row = self.nights.loc[night]
         gap = price.calcul_ecart((night - self.today).days, row["free"], row["rooms"])
-        value = price.prix_selon_maj(maj, gap, self.market.loc[night].tolist(), self.lowest)
+        around = self.market.loc[night] if market is None else market
+        value = price.prix_selon_maj(maj, gap, list(around), self.lowest)
         return None if pd.isna(value) else round(min(max(value, self.lowest), self.highest), 2)
 
     def night_prices(self, night, readings):
@@ -403,6 +426,80 @@ def last_prices(readings):
 def reading_days(readings):
     """Nombre de jours où au moins un relevé a été enregistré."""
     return pd.to_datetime(readings["releve_le"]).dt.normalize().nunique()
+
+
+def compare(readings, since=None):
+    """Dernier relevé de chaque (nuit, hôtel) et son évolution depuis `since` (ou le premier relevé).
+
+    `readings` a les colonnes de PrixHotel, triées du plus ancien au plus récent.
+    Le départ est le dernier relevé avec un prix à `since` ou avant ; à défaut, le premier avec un prix
+    après `since`. Un relevé sans offre n'est jamais un départ.
+    """
+    if readings.empty:
+        return pd.DataFrame(columns=COMPARE_COLUMNS)
+    last = readings.drop_duplicates(["nuit", "hotel"], keep="last")[["nuit", "hotel", "prix", "releve_le", "source"]]
+    priced = readings.dropna(subset=["prix"])
+    if priced.empty:
+        return last.assign(
+            prix=last["prix"].astype(float),
+            before=float("nan"),
+            before_at=pd.NaT,
+            before_source=None,
+            change=float("nan"),
+        ).reset_index(drop=True)
+
+    if since is None:
+        start = priced.drop_duplicates(["nuit", "hotel"], keep="first")
+    else:
+        cutoff = pd.Timestamp(since)
+        read_at = pd.to_datetime(priced["releve_le"])
+        at_or_before = priced[read_at <= cutoff].drop_duplicates(["nuit", "hotel"], keep="last")
+        after = priced[read_at > cutoff].drop_duplicates(["nuit", "hotel"], keep="first")
+        start = pd.concat([at_or_before, after]).drop_duplicates(["nuit", "hotel"], keep="first")
+    start = start[["nuit", "hotel", "prix", "releve_le", "source"]].rename(
+        columns={"prix": "before", "releve_le": "before_at", "source": "before_source"}
+    )
+    result = last.merge(start, on=["nuit", "hotel"], how="left")
+    result["prix"] = result["prix"].astype(float)
+    result["before"] = result["before"].astype(float)
+    result["change"] = result["prix"] - result["before"]
+    return result[COMPARE_COLUMNS]
+
+
+def calculated_prices(sheet, adults, readings):
+    """{nuit: prix ou None} pour les nuits de `sheet.nights`.
+
+    Pour 2 adultes : exactement ce que WuBook recevra. Pour 1, 3 ou 4 adultes : même formule sur les
+    derniers relevés publics des concurrents pour ce nombre d'adultes ; les nuits sans aucun concurrent
+    relevé pour ce nombre d'adultes sont absentes. None signifie que la règle garde le prix en place.
+    """
+    if sheet.nights.empty:
+        return {}
+    if adults == 2:
+        return {night: sheet.price_with_rule(night, rule) for night, rule in sheet.nights["rule"].items()}
+    if readings is None or readings.empty:
+        return {}
+    comp_names = competitors()
+    sub = readings[readings["hotel"].isin(comp_names)]
+    if "source" in sub:
+        sub = sub[~sub["source"].isin(MY_SOURCES)]
+    if "adulte" in sub:
+        sub = sub[sub["adulte"] == adults]
+    if sub.empty:
+        return {}
+    last = sub.drop_duplicates(["nuit", "hotel"], keep="last")
+    seen = set(last["nuit"])
+    table = (
+        last.pivot(index="nuit", columns="hotel", values="prix")
+        .reindex(index=sheet.nights.index, columns=comp_names)
+        .astype(float)
+    )
+    market = price.prix_concurrents(table)
+    return {
+        night: sheet.price_with_rule(night, rule, market.loc[night])
+        for night, rule in sheet.nights["rule"].items()
+        if night in seen
+    }
 
 
 def last_events(my_nights):

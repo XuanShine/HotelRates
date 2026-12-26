@@ -4,7 +4,7 @@ from html import escape
 
 import pandas as pd
 
-from .formats import MONTHS, euros, percent, short_day
+from .formats import DAYS, FULL_DAYS, MONTHS, euros, percent, short_day
 
 MINE = "#1f4e5f"
 OTHERS = "#7c8ba1"
@@ -19,6 +19,7 @@ PRICES_LEGEND = (
     ("line", MINE, "Mon prix"), ("line", OTHERS, "Concurrents, médiane"),
     ("area", BAND, "Concurrents, du moins cher au plus cher"), ("area", EVENT, "Événement"),
 )
+WEEKDAYS_LEGEND = (("bar", MINE, "Mon prix"), ("bar", OTHERS, "Concurrents, médiane"))
 
 
 def prices(nights):
@@ -89,25 +90,67 @@ def years(nights, hotel):
     ])
 
 
+def weekdays(table):
+    """Prix moyen par jour de la semaine : colonnes groupées, un seul axe Y qui part de 0."""
+    tips = [
+        _tip(FULL_DAYS[day].capitalize(), "", [
+            (MINE, "Mon prix", euros(row.price, 2)),
+            (OTHERS, "Concurrents, médiane", euros(row.median)),
+        ])
+        for day, row in zip(table.index, table.itertuples())
+    ]
+    axis = {"axisLine": {"show": False}, "axisTick": {"show": False}}
+    bar = {"type": "bar", "barMaxWidth": 20, "barGap": "10%"}
+    return _base(
+        axis | {
+            "type": "category", "data": list(DAYS), "axisLine": {"lineStyle": {"color": GRID}},
+            "axisLabel": {"color": MUTED},
+        },
+        axis | {
+            "type": "value", "min": 0, "axisLabel": {"color": MUTED, "formatter": "{value} €"},
+            "splitLine": {"lineStyle": {"color": GRID}},
+        },
+        [
+            bar | {
+                "name": "Mon prix", "data": _values(table["price"], tips),
+                "itemStyle": {"color": MINE, "borderRadius": [4, 4, 0, 0]},
+            },
+            bar | {
+                "name": "Concurrents, médiane", "data": _values(table["median"]),
+                "itemStyle": {"color": OTHERS, "borderRadius": [4, 4, 0, 0]},
+            },
+        ],
+        pointer={"type": "shadow"},
+    )
+
+
 def _with_event(text, event):
     return f"{text}, {event}" if event else text
 
 
-def _options(days, series):
-    ticks = _ticks(days)
-    axis = {"axisLine": {"show": False}, "axisTick": {"show": False}}
+def _base(x_axis, y_axis, series, pointer=None):
     return {
         "animation": False,
         "textStyle": {"fontFamily": FONT, "fontSize": 12},
         "grid": {"left": 4, "right": 8, "top": 12, "bottom": 4, "containLabel": True},
         "tooltip": {
             "trigger": "axis", "confine": True, "padding": [8, 12], "borderColor": GRID,
-            "axisPointer": {"type": "line", "lineStyle": {"color": MUTED, "type": "solid", "width": 1}},
+            "axisPointer": pointer or {"type": "line", "lineStyle": {"color": MUTED, "type": "solid", "width": 1}},
             "textStyle": {"color": TEXT, "fontSize": 13, "fontFamily": FONT},
             # Le texte, préparé et protégé en Python, voyage avec la première série.
             ":formatter": "items => items.find(item => item.data && item.data.tip)?.data.tip || ''",
         },
-        "xAxis": axis | {
+        "xAxis": x_axis,
+        "yAxis": y_axis,
+        "series": series,
+    }
+
+
+def _options(days, series):
+    ticks = _ticks(days)
+    axis = {"axisLine": {"show": False}, "axisTick": {"show": False}}
+    return _base(
+        axis | {
             "type": "category", "data": [day.strftime("%Y-%m-%d") for day in days], "axisLine": {"lineStyle": {"color": GRID}},
             "axisLabel": {
                 "color": MUTED, "hideOverlap": True,
@@ -115,14 +158,14 @@ def _options(days, series):
                 ":formatter": f"(value, index) => ({json.dumps(ticks)})[index]",
             },
         },
-        "yAxis": [
+        [
             axis | {"type": "value", "scale": True, "axisLabel": {"color": MUTED, "formatter": "{value} €"},
                     "splitLine": {"lineStyle": {"color": GRID}}},
             # Hauteur des bandes d'événement. Même masqué, un axe réserve la place de ses étiquettes.
             {"type": "value", "min": 0, "max": 1, "show": False, "axisLabel": {"show": False}},
         ],
-        "series": series,
-    }
+        series,
+    )
 
 
 def _line(name, values, color, tips=None, z=2):
