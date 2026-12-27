@@ -3,6 +3,7 @@ import pandas as pd
 from nicegui import app, run, ui
 
 from .. import history
+from ..database import my_hotel
 from . import analysis, charts, data, theme
 from .formats import DAYS, MISSING, MONTHS, NBSP, euros, full_day, number, percent, plural, short_day
 from .prices_page import NightDialog
@@ -61,15 +62,15 @@ HOTEL_CELLS = {
 
 
 def page():
-    with theme.frame("/analyse") as (name, sheet_key):
-        AnalysisView(name, sheet_key)
+    with theme.frame("/analyse"):
+        AnalysisView()
 
 
 class AnalysisView:
-    def __init__(self, name, sheet_key):
-        self.name, self.sheet_key = name, sheet_key
-        self.sheet = None
-        self.sheet_error = None
+    def __init__(self):
+        self.name = my_hotel().name
+        self.snapshot = None
+        self.snapshot_error = None
         self.history_error = None
         self.readings = pd.DataFrame()
         self.mine = pd.DataFrame()
@@ -166,15 +167,15 @@ class AnalysisView:
         self.show()
 
     async def load(self):
-        self.sheet_error = None
+        self.snapshot_error = None
         self.history_error = None
         try:
-            self.sheet = await run.io_bound(data.read_sheet, self.sheet_key)
+            self.snapshot = await run.io_bound(data.read_snapshot)
         except Exception as error:
-            self.sheet_error = error
+            self.snapshot_error = error
         else:
-            if not self.sheet.nights.empty:
-                first, last = self.sheet.nights.index[0], self.sheet.nights.index[-1]
+            if not self.snapshot.nights.empty:
+                first, last = self.snapshot.nights.index[0], self.snapshot.nights.index[-1]
                 try:
                     self.readings = await run.io_bound(history.public_prices, first, last, adults=2)
                     self.mine = await run.io_bound(history.my_prices, first, last)
@@ -190,7 +191,7 @@ class AnalysisView:
 
     def show(self):
         self._show_messages()
-        if self.sheet is None:
+        if self.snapshot is None:
             self.content.visible = False
             return
 
@@ -198,7 +199,7 @@ class AnalysisView:
         self._update_layout()
         delta = data.PERIODS[self.since.value]
         cutoff = None if delta is None else pd.Timestamp.now() - delta
-        full_table = analysis.night_table(self.sheet, self.readings, self.mine, cutoff)
+        full_table = analysis.night_table(self.snapshot, self.readings, self.mine, cutoff)
         table = full_table.iloc[:self.days.value]
 
         self._show_tiles(analysis.figures(table))
@@ -209,18 +210,18 @@ class AnalysisView:
         self.weekday_chart.options.update(charts.weekdays(analysis.weekdays(table)))
         self.weekday_chart.update()
 
-        hotels_df = analysis.hotels(self.sheet, self.readings, table, cutoff)
+        hotels_df = analysis.hotels(self.snapshot, self.readings, table, cutoff)
         self.hotels_table.update_rows([_hotel_row(row) for row in hotels_df.itertuples()])
 
     def _show_messages(self):
         self.messages.clear()
-        self.messages.visible = bool(self.sheet_error or self.history_error)
+        self.messages.visible = bool(self.snapshot_error or self.history_error)
         with self.messages:
-            if self.sheet_error is not None:
+            if self.snapshot_error is not None:
                 theme.notice(
                     "error",
-                    "Google Sheet illisible",
-                    f"{data.explain(self.sheet_error)}. Nouvel essai dans une minute.",
+                    "Base de données illisible",
+                    f"{data.explain(self.snapshot_error)}. Nouvel essai dans une minute.",
                 )
             if self.history_error is not None:
                 theme.notice("error", "Historique illisible", data.explain(self.history_error))
@@ -250,7 +251,7 @@ class AnalysisView:
         rows = []
         for item in items:
             row = table.loc[item["night"]]
-            calculated = self.sheet.price_with_rule(item["night"], row["rule"])
+            calculated = self.snapshot.price_with_rule(item["night"], row["rule"])
             rows.append(_advice_row(row, item, calculated))
         self.advice_table.update_rows(rows)
 

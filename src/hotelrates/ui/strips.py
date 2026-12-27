@@ -19,7 +19,7 @@ DEFAULT_AXIS = (50.0, 150.0)
 HEIGHTS = (28, 50, 72)  # trois hauteurs fixes, la même pour un hôtel toutes les nuits
 
 
-def night_rows(sheet, nights, hotels, adults, readings, current, sent, since, has_room):
+def night_rows(snapshot, nights, hotels, adults, readings, current, sent, since, has_room):
     """Une ligne par nuit : points des hôtels, médiane, mon prix et prix calculé."""
     nights = [pd.Timestamp(night).normalize() for night in nights]
     readings = _for_adults(readings, adults)
@@ -32,17 +32,17 @@ def night_rows(sheet, nights, hotels, adults, readings, current, sent, since, ha
     public_by = {(pd.Timestamp(row["nuit"]).normalize(), row["hotel"]): row for row in public.to_dict("records")}
     read_by_night = {pd.Timestamp(row["nuit"]).normalize(): row for row in mine_read.to_dict("records")}
     sent_by_night = {pd.Timestamp(row["nuit"]).normalize(): row for row in mine_sent.to_dict("records")}
-    calculated = data.calculated_prices(sheet, adults, readings) if sheet is not None else {}
+    calculated = data.calculated_prices(snapshot, adults, readings) if snapshot is not None else {}
     shown = [hotel.short for hotel in hotels]
     used = {hotel.short for hotel in hotels if hotel.concurrent}
     lanes = {hotel.short: HEIGHTS[index % 3] for index, hotel in enumerate(hotels)}
     table = _price_table(nights, shown, public_by)
     ignored_mask = outliers(table) if shown else pd.DataFrame()
     now = pd.Timestamp.now()
-    sheet_nights = sheet.nights if sheet is not None else None
+    snapshot_nights = snapshot.nights if snapshot is not None else None
     rows = []
     for night in nights:
-        sheet_row = sheet_nights.loc[night] if sheet_nights is not None and night in sheet_nights.index else None
+        snapshot_row = snapshot_nights.loc[night] if snapshot_nights is not None and night in snapshot_nights.index else None
         marks, ignored = [], []
         no_offer, read = [], 0
         for hotel in hotels:
@@ -75,22 +75,22 @@ def night_rows(sheet, nights, hotels, adults, readings, current, sent, since, ha
         median = float(pd.Series(competitor_prices).median()) if competitor_prices else None
         low = min(competitor_prices) if competitor_prices else None
         high = max(competitor_prices) if competitor_prices else None
-        mine = _mine(night, adults, has_room, sheet_row, read_by_night.get(night), sent_by_night.get(night))
+        mine = _mine(night, adults, has_room, snapshot_row, read_by_night.get(night), sent_by_night.get(night))
         diff = None
         if mine is not None and median:
             diff = (mine["price"] / median - 1) * 100
-        if sheet is None or night not in calculated:
+        if snapshot is None or night not in calculated:
             calc, calc_known = None, False
         else:
             calc, calc_known = calculated[night], True
         rows.append({
             "night": night,
-            "event": "" if sheet_row is None else (sheet_row["event"] or ""),
+            "event": "" if snapshot_row is None else (snapshot_row["event"] or ""),
             "weekend": night.weekday() in (4, 5),
-            "occupancy": None if sheet_row is None or pd.isna(sheet_row["occupancy"]) else float(sheet_row["occupancy"]),
-            "target": None if sheet_row is None or pd.isna(sheet_row["target"]) else float(sheet_row["target"]),
-            "free": None if sheet_row is None or pd.isna(sheet_row["free"]) else float(sheet_row["free"]),
-            "rule": "" if sheet_row is None else (sheet_row["rule"] or ""),
+            "occupancy": None if snapshot_row is None or pd.isna(snapshot_row["occupancy"]) else float(snapshot_row["occupancy"]),
+            "target": None if snapshot_row is None or pd.isna(snapshot_row["target"]) else float(snapshot_row["target"]),
+            "free": None if snapshot_row is None or pd.isna(snapshot_row["free"]) else float(snapshot_row["free"]),
+            "rule": "" if snapshot_row is None else (snapshot_row["rule"] or ""),
             "mine": mine,
             "calculated": calc,
             "calculated_known": calc_known,
@@ -252,7 +252,7 @@ def _price_table(nights, hotels, public_by):
     return pd.DataFrame(data_cols, index=pd.Index(nights, name="nuit"))
 
 
-def _mine(night, adults, has_room, sheet_row, read_row, sent_row):
+def _mine(night, adults, has_room, snapshot_row, read_row, sent_row):
     if has_room and read_row is not None and pd.notna(read_row["prix"]):
         return {
             "price": float(read_row["prix"]),
@@ -263,8 +263,8 @@ def _mine(night, adults, has_room, sheet_row, read_row, sent_row):
     if adults != 2:
         return None
     price = None
-    if sheet_row is not None and pd.notna(sheet_row["price"]):
-        price = float(sheet_row["price"])
+    if snapshot_row is not None and pd.notna(snapshot_row["price"]):
+        price = float(snapshot_row["price"])
     elif sent_row is not None and pd.notna(sent_row["prix"]):
         price = float(sent_row["prix"])
     if price is None:

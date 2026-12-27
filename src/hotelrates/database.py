@@ -3,6 +3,7 @@
 La base fait foi. first_hotels(), first_settings() et first_events() ne servent qu'à remplir une table vide :
 les modifier ensuite ne change rien à une base déjà remplie.
 """
+import json
 import os
 import sqlite3
 from contextlib import closing, contextmanager
@@ -17,7 +18,7 @@ from sqlmodel import Session, SQLModel, create_engine, select
 
 from .events import public_holidays
 from .first_events import first_events
-from .models import Evenement, Hotel, Settings, TypeChambre, WUBOOK
+from .models import ChoixNuit, Demande, Evenement, Hotel, Settings, TypeChambre, WUBOOK
 from .paths import db_path
 
 load_dotenv()
@@ -107,6 +108,8 @@ def _upgrade(connection):
         )
     if lacks("reglages", "minutes_adultes"):
         connection.execute(text("ALTER TABLE reglages ADD COLUMN minutes_adultes INTEGER NOT NULL DEFAULT 30"))
+    if lacks("reglages", "jours_vente"):
+        connection.execute(text("ALTER TABLE reglages ADD COLUMN jours_vente INTEGER NOT NULL DEFAULT 365"))
 
 
 def _copy_database(reason):
@@ -182,6 +185,63 @@ def _add_vat_to_old_prices(connection, copied):
     connection.exec_driver_sql("PRAGMA user_version = 1")
 
 
+def _blank(value):
+    if value is None:
+        return None
+    text_value = str(value).strip()
+    return text_value or None
+
+
+def _fixed_rule(price):
+    """Prix fixe au format de `rule_cell` : entier sans décimale."""
+    number = float(price)
+    return json.dumps([int(number) if number == int(number) else number])
+
+
+def _my_short(connection):
+    """Nom court de mon hôtel : la ligne `mon_hotel`, sinon celui de `first_hotels()` si la table est vide."""
+    row = connection.execute(text("SELECT short FROM hotel WHERE mon_hotel = 1")).first()
+    if row:
+        return row[0]
+    if connection.execute(text("SELECT 1 FROM hotel LIMIT 1")).first() is None:
+        return next(hotel.short for hotel in first_hotels() if hotel.mon_hotel)
+    return None
+
+
+def _take_choices(connection):
+    """Reprend, une seule fois, les règles et notes encore dans `etatnuit` pour les nuits à venir."""
+    hotel = _my_short(connection)
+    if hotel is None:
+        logger.info("0 nuit reprise depuis l'état des nuits")
+        return
+    today = datetime.now().strftime("%Y-%m-%d")
+    rows = connection.execute(text(
+        "SELECT nuit, maj, evenement FROM etatnuit AS e "
+        "WHERE hotel = :hotel AND nuit >= :today AND releve_le = ("
+        "SELECT MAX(releve_le) FROM etatnuit WHERE nuit = e.nuit AND hotel = e.hotel)"
+    ), {"hotel": hotel, "today": today}).all()
+    now = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+    taken = 0
+    for nuit, maj, evenement in rows:
+        maj, note = _blank(maj), _blank(evenement)
+        if maj is None and note is None:
+            continue
+        if maj is not None and maj.lower() == "non":
+            price = connection.execute(text(
+                "SELECT prix FROM prixhotel WHERE hotel = :hotel AND nuit = :nuit "
+                "AND source = :source AND adulte = 2 AND prix IS NOT NULL "
+                "ORDER BY releve_le DESC LIMIT 1"
+            ), {"hotel": hotel, "nuit": nuit, "source": WUBOOK}).first()
+            if price is not None:
+                maj = _fixed_rule(price[0])
+        connection.execute(text(
+            "INSERT INTO choixnuit (nuit, maj, note, modifie_le) VALUES (:nuit, :maj, :note, :modifie_le)"
+        ), {"nuit": nuit, "maj": maj, "note": note, "modifie_le": now})
+        taken += 1
+    if taken:
+        logger.info(f"{taken} nuit{'s' if taken != 1 else ''} reprise{'s' if taken != 1 else ''} depuis l'état des nuits")
+
+
 @contextmanager
 def open_session():
     """Session SQLModel pour modifier la base, enregistrée à la sortie du `with` s'il n'y a pas d'erreur."""
@@ -189,10 +249,14 @@ def open_session():
     engine = _open_to_write()
     try:
         with engine.begin() as connection:
+            # Dans la même transaction que create_all : l'automate et l'interface démarrent ensemble.
+            had_choices = inspect(connection).has_table("choixnuit")
             SQLModel.metadata.create_all(connection)
             _upgrade(connection)
             merged = _merge_old_tables(connection)
             _add_vat_to_old_prices(connection, copied=merged)
+            if not had_choices:
+                _take_choices(connection)
         with Session(engine) as session:
             if session.exec(select(Hotel)).first() is None:
                 session.add_all(first_hotels())
@@ -264,18 +328,82 @@ def my_hotel():
 
 
 def competitors():
-    """Colonnes du Sheet qui comptent dans le calcul de mes prix."""
+    """Noms courts des hôtels qui comptent dans le calcul de mes prix."""
     return [hotel.short for hotel in read_hotels() if hotel.concurrent]
 
 
 def followed():
-    """{colonne du Sheet: identifiant TripAdvisor} des hôtels dont les prix sont relevés."""
+    """{nom court: identifiant TripAdvisor} des hôtels dont les prix sont relevés."""
     return {hotel.short: hotel.id_tripadvisor for hotel in read_hotels() if not hotel.mon_hotel}
 
 
 def find_hotel(short):
-    """L'hôtel de cette colonne du Sheet, None s'il n'est pas dans la base."""
+    """L'hôtel de ce nom court, None s'il n'est pas dans la base."""
     return next((hotel for hotel in read_hotels() if hotel.short == short), None)
+
+
+def read_choices():
+    """{nuit ISO: ChoixNuit}. Lève si la base est illisible ou si la table manque.
+
+    `{}` seulement si le fichier de base n'existe pas : sans règle, les nuits d'événement seraient bradées.
+    """
+    if not db_path().exists():
+        return {}
+    engine = create_engine(_read_url(), connect_args={"timeout": 30})
+    try:
+        if not inspect(engine).has_table("choixnuit"):
+            raise RuntimeError("Table choixnuit absente")
+        with Session(engine) as session:
+            return {row.nuit: row for row in session.exec(select(ChoixNuit)).all()}
+    finally:
+        engine.dispose()
+
+
+def save_choices(nights, **changes):
+    """Crée, met à jour ou supprime les choix de ces nuits. Une ligne seulement si `maj` ou `note` est rempli."""
+    now = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+    with open_session() as session:
+        for night in nights:
+            key = night.strftime("%Y-%m-%d") if hasattr(night, "strftime") else str(night)[:10]
+            row = session.get(ChoixNuit, key)
+            maj = row.maj if row else None
+            note = row.note if row else None
+            if "maj" in changes:
+                maj = _blank(changes["maj"])
+            if "note" in changes:
+                note = _blank(changes["note"])
+            if maj is None and note is None:
+                if row is not None:
+                    session.delete(row)
+            elif row is None:
+                session.add(ChoixNuit(nuit=key, maj=maj, note=note, modifie_le=now))
+            else:
+                row.maj, row.note, row.modifie_le = maj, note, now
+
+
+def ask_update():
+    """Enregistre une demande de mise à jour. Un doublon dans la même seconde est ignoré."""
+    now = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+    with open_session() as session:
+        session.connection().execute(insert(Demande).on_conflict_do_nothing(), [{"demandee_le": now}])
+
+
+def take_requests():
+    """Vrai s'il y avait une demande, et les supprime avant l'exécution.
+
+    Une tâche bloquée fait redémarrer le processus : la demande ne doit pas se rejouer en boucle.
+    Lit d'abord en lecture seule, et n'ouvre la base en écriture que s'il y a une demande.
+    """
+    if not db_path().exists() or not db_path().stat().st_size:
+        return False
+    with open_to_read() as connection:
+        if not inspect(connection).has_table("demande"):
+            return False
+        if connection.execute(text("SELECT 1 FROM demande LIMIT 1")).first() is None:
+            return False
+    with open_session() as session:
+        session.connection().execute(text("DELETE FROM demande"))
+    return True
 
 
 def read_rooms():

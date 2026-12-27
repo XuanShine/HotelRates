@@ -1,7 +1,9 @@
-"""Jours fériés de la table `evenement`."""
+"""Jours fériés de la table `evenement`, et libellé affiché pour chaque nuit."""
+import unicodedata
 from datetime import date, timedelta
 
 import holidays
+import pandas as pd
 
 from .models import Evenement
 
@@ -31,3 +33,37 @@ def public_holidays(year):
             importance=2 if nights >= 3 else 1,
         ))
     return found
+
+
+def _plain(text):
+    """Sans accents ni casse, pour comparer une note et un nom d'événement."""
+    decomposed = unicodedata.normalize("NFD", str(text or ""))
+    return "".join(char for char in decomposed if unicodedata.category(char) != "Mn").casefold()
+
+
+def _iso(night):
+    return pd.Timestamp(night).strftime("%Y-%m-%d")
+
+
+def night_labels(nights, events, notes):
+    """{nuit: texte} : la note d'abord, puis les événements et jours fériés qui couvrent la nuit.
+
+    Les vacances n'apparaissent pas. Un nom déjà contenu dans la note (ou l'inverse) n'est pas répété.
+    """
+    notes = {_iso(night): text for night, text in (notes or {}).items() if text}
+    covering = [event for event in events if event.type in ("evenement", "ferie")]
+    labels = {}
+    for night in nights:
+        iso = _iso(night)
+        note = notes.get(iso) or ""
+        names = []
+        for event in sorted(
+            (event for event in covering if event.premiere_nuit <= iso <= event.derniere_nuit),
+            key=lambda event: (-event.importance, event.premiere_nuit, event.nom),
+        ):
+            folded_note, folded_name = _plain(note), _plain(event.nom)
+            if folded_name and (folded_name in folded_note or (folded_note and folded_note in folded_name)):
+                continue
+            names.append(event.nom)
+        labels[night] = " · ".join(part for part in (note, *names) if part)
+    return labels

@@ -8,9 +8,8 @@ from unittest.mock import patch
 
 sys.path[:0] = [str(Path(__file__).resolve().parents[1] / "src"), str(Path(__file__).parent)]
 
-from fakes import COMPETITORS, FakeWorksheet, FakeWubook, data_folder, night, use_worksheets
+from fakes import COMPETITORS, FakeWubook, data_folder, night
 from hotelrates import database, history, wubook_api
-from hotelrates.adapters import sheets
 from hotelrates.models import Settings
 from hotelrates.ui import data, settings
 from hotelrates.ui.formats import NBSP
@@ -26,7 +25,7 @@ F1 = {
     "concurrent": False,
 }
 OTHER = {
-    "jours_suivis": 60.0, "minutes_releve": 15.0, "minutes_prix_manquant": 20.0, "minutes_adultes": 45.0,
+    "jours_suivis": 60.0, "jours_vente": 365.0, "minutes_releve": 15.0, "minutes_prix_manquant": 20.0, "minutes_adultes": 45.0,
     "heure_ce_soir": "02:30", "minutes_calcul": 30.0, "prix_min": 49.5, "prix_max": 500.0,
 }
 
@@ -37,10 +36,7 @@ class SettingsPagesTests(unittest.TestCase):
         self.enterContext(patch.dict(os.environ))
         for name in ("MIN_PRICE", "MAX_PRICE"):
             os.environ.pop(name, None)
-        data._sheets.clear()
-        self.enterContext(use_worksheets(FakeWorksheet("Feuille1", [
-            ["  ", "maj", "Aroma", "Notes", "Ancien", "Vide", *COMPETITORS], [night(0), "", 80, "à voir", 70, "", *range(60, 67)],
-        ])))
+        database.fill_database()
 
     def hotels(self):
         return {hotel.id: hotel for hotel in database.read_hotels()}
@@ -79,29 +75,21 @@ class SettingsPagesTests(unittest.TestCase):
         self.assertEqual(wrong, {"id_tripadvisor": "C'est la page de Hotel de la Poste, déjà dans la liste"})
 
     def test_a_hotel_is_added(self):
-        settings.add_hotel("key", F1)
+        settings.add_hotel(F1)
         hotel = self.hotels()["f1villeneuve"]
         self.assertEqual((hotel.name, hotel.ville, hotel.short, hotel.concurrent, hotel.mon_hotel),
                          ("F1 Villeneuve-Loubet", "Villeneuve-Loubet", "F1Villeneuve", False, False))
         self.assertEqual(database.followed()["F1Villeneuve"], "g187247-d507525")
 
-    def test_the_column_of_a_new_hotel_must_be_free(self):
-        for column in ("maj", "aroma", "Libre", "Notes", "Ancien"):
-            self.assertIn("short", self.refused(settings.add_hotel, "key", F1 | {"short": column}), column)
-        self.assertEqual(self.refused(settings.add_hotel, "key", F1 | {"short": "LAPOSTE"}), {"short": "Déjà pris par un autre hôtel"})
+    def test_the_short_name_of_a_new_hotel_must_be_free(self):
+        self.assertEqual(self.refused(settings.add_hotel, F1 | {"short": "LAPOSTE"}), {"short": "Déjà pris par un autre hôtel"})
         for column in ("", "Hôtel", "deux mots", "x" * 21):
-            self.assertIn("short", self.refused(settings.add_hotel, "key", F1 | {"short": column}), column)
-        settings.add_hotel("key", F1 | {"short": "Vide"})
+            self.assertIn("short", self.refused(settings.add_hotel, F1 | {"short": column}), column)
+        settings.add_hotel(F1 | {"short": "Vide"})
 
         history.save_competitor_price(night(0), "Ancien", 70, "xotelo")  # a hotel followed in the past
-        settings.add_hotel("key", F1 | {"short": "Ancien", "id_tripadvisor": "g1-d1"})
+        settings.add_hotel(F1 | {"short": "Ancien", "id_tripadvisor": "g1-d1"})
         self.assertEqual(list(database.followed())[-2:], ["Vide", "Ancien"])
-
-    def test_nothing_is_added_when_the_sheet_cannot_be_checked(self):
-        with patch.object(sheets, "open_worksheet", side_effect=ConnectionError("coupure")), self.assertRaises(ConnectionError) as error:
-            settings.add_hotel("key", F1)
-        self.assertEqual(settings.explain(error.exception), "Google est injoignable")
-        self.assertNotIn("f1villeneuve", self.hotels())
 
     def test_a_hotel_is_removed(self):
         settings.remove_hotel("casabella")
@@ -122,9 +110,9 @@ class SettingsPagesTests(unittest.TestCase):
         self.assertIsInstance(database.read_settings().minutes_calcul, int)
         self.assertIsInstance(database.read_settings().minutes_adultes, int)
         wrong = self.refused(settings.save_settings, OTHER | {
-            "minutes_calcul": 4, "minutes_releve": None, "minutes_adultes": 4, "heure_ce_soir": "", "jours_suivis": 400,
+            "minutes_calcul": 4, "minutes_releve": None, "minutes_adultes": 4, "heure_ce_soir": "", "jours_suivis": 701, "jours_vente": 800,
         })
-        self.assertEqual(set(wrong), {"minutes_calcul", "minutes_releve", "minutes_adultes", "heure_ce_soir", "jours_suivis"})
+        self.assertEqual(set(wrong), {"minutes_calcul", "minutes_releve", "minutes_adultes", "heure_ce_soir", "jours_suivis", "jours_vente"})
         self.assertEqual(self.refused(settings.save_settings, OTHER | {"prix_min": 500}), {"prix_max": "Doit dépasser le prix minimum"})
 
     @unittest.skipIf(os.geteuid() == 0, "root writes everywhere")

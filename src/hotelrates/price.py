@@ -70,9 +70,12 @@ import numpy as np
 import pandas as pd
 from loguru import logger
 
-from .adapters.sheets import describe_dates, export_values, load_df
 from .database import competitors
-from .limits import outliers, price_bounds
+from .limits import describe_dates, outliers, price_bounds
+
+SANS_OFFRE = pd.Timedelta(days=14)  # un prix suivi d'une absence d'offre ne compte plus au-delà
+TROU_MAX = 3  # nuits sans prix comblées par la voisine
+PRIX_MIN_PAR_NUIT = 3  # en dessous, un prix ne se calcule pas pendant que les nuits nouvelles sont relevées
 
 def calcul_price(ecart_TO, echelle_a_comparer:list, prix_min):
     """Prix entre le moins cher (écart -25) et le plus cher (écart +15) de l'échelle, jamais sous `prix_min`.
@@ -151,19 +154,63 @@ def evaluer_performance_booking(jours_restants, to_actuel):
     return statut, round(target_to, 1), action, facteur_prix, round(ecart, 0)
 
 
-def prix_concurrents(df):
-    """Prix des concurrents sans valeur aberrante, les trous étant comblés par la nuit voisine."""
+def _fill_holes(series):
+    """Comble une suite d'au plus TROU_MAX nuits sans prix par la nuit précédente, à défaut la suivante."""
+    values = series.to_numpy(dtype=float, copy=True)
+    length = len(values)
+    index = 0
+    while index < length:
+        if not np.isnan(values[index]):
+            index += 1
+            continue
+        end = index
+        while end < length and np.isnan(values[end]):
+            end += 1
+        if end - index <= TROU_MAX:
+            if index > 0 and not np.isnan(values[index - 1]):
+                values[index:end] = values[index - 1]
+            elif end < length:
+                values[index:end] = values[end]
+        index = end
+    return pd.Series(values, index=series.index)
+
+
+def prix_concurrents(releves, nuits, maintenant=None):
+    """Prix des concurrents retenus pour le calcul. NaN : écarté.
+
+    `releves` : relevés publics triés du plus ancien au plus récent (colonnes de PrixHotel).
+    `nuits` : DatetimeIndex continu.
+    """
     noms = competitors()
-    absents = [name for name in noms if name not in df.columns]
-    if absents:
-        logger.warning(f"Concurrents sans colonne dans le Sheet: {', '.join(absents)}")
-    presents = [name for name in noms if name in df.columns]
-    prix = df[presents].apply(pd.to_numeric, errors="coerce")
+    maintenant = pd.Timestamp.now() if maintenant is None else pd.Timestamp(maintenant)
+    prix = pd.DataFrame(np.nan, index=nuits, columns=noms, dtype=float)
+    if releves is not None and not releves.empty and noms:
+        table = releves.copy()
+        table["nuit"] = pd.to_datetime(table["nuit"])
+        table["releve_le"] = pd.to_datetime(table["releve_le"])
+        table = table[table["hotel"].isin(noms)]
+        last = table.drop_duplicates(["nuit", "hotel"], keep="last")
+        priced = table.dropna(subset=["prix"]).drop_duplicates(["nuit", "hotel"], keep="last")
+        if not priced.empty:
+            last_price = priced.pivot(index="nuit", columns="hotel", values="prix")
+            last_price_at = priced.pivot(index="nuit", columns="hotel", values="releve_le")
+            last_offer = last.pivot(index="nuit", columns="hotel", values="prix")
+            last_offer = last_offer.reindex(index=last_price.index, columns=last_price.columns)
+            last_price_at = last_price_at.reindex(index=last_price.index, columns=last_price.columns)
+            # Dernière lecture avec prix, ou sans offre depuis 14 jours au plus.
+            keep = last_offer.notna() | ((maintenant - last_price_at) <= SANS_OFFRE)
+            prix = last_price.where(keep).reindex(index=nuits, columns=noms).astype(float)
     aberrants = outliers(prix)
-    for hotel in presents:
-        if aberrants[hotel].any():
-            logger.warning(f"{hotel}: prix aberrant ignoré le {describe_dates(df.index[aberrants[hotel]])}")
-    return prix.mask(aberrants).ffill().bfill()
+    for hotel in noms:
+        if hotel in aberrants and aberrants[hotel].any():
+            logger.warning(f"{hotel}: prix aberrant ignoré le {describe_dates(prix.index[aberrants[hotel]])}")
+    prix = prix.mask(aberrants)
+    for hotel in noms:
+        prix[hotel] = _fill_holes(prix[hotel])
+    needed = min(PRIX_MIN_PAR_NUIT, len(noms))
+    too_few = prix.notna().sum(axis=1) < needed
+    prix.loc[too_few] = np.nan
+    return prix
 
 
 def prix_selon_maj(maj, ecart_TO, concurrents, prix_min):
@@ -184,42 +231,35 @@ def prix_selon_maj(maj, ecart_TO, concurrents, prix_min):
     return (1 + pourcentage / 100) * calcul_price(ecart_TO, concurrents, prix_min)
 
 
-def calcul_price_df(df):
-    """Remplit `ecart_TO` et `Aroma`. Une nuit impossible à calculer garde son prix."""
+def calcul_prix(nuits, concurrents):
+    """Ajoute `ecart_TO` et `prix`. NaN : le prix en place est laissé. `non` n'envoie rien."""
     now = pd.Timestamp.now().normalize()
-    occupation = df[["Libre", "Dispo"]].apply(pd.to_numeric, errors="coerce")
-    df["ecart_TO"] = [
+    result = nuits.copy()
+    occupation = result[["libre", "dispo"]].apply(pd.to_numeric, errors="coerce")
+    result["ecart_TO"] = [
         calcul_ecart((nuit - now).days, libre, dispo)
         for nuit, libre, dispo in occupation.itertuples()
     ]
-    concurrents = prix_concurrents(df)
     prix_min, prix_max = price_bounds()
     prix = pd.Series(
         [
-            prix_selon_maj(maj, ecart_TO, concurrents.loc[nuit].tolist(), prix_min)
-            for nuit, maj, ecart_TO in zip(df.index, df["maj"], df["ecart_TO"])
+            prix_selon_maj(
+                maj, ecart_TO,
+                concurrents.loc[nuit].tolist() if nuit in concurrents.index else [],
+                prix_min,
+            )
+            for nuit, maj, ecart_TO in zip(result.index, result["maj"], result["ecart_TO"])
         ],
-        index=df.index,
+        index=result.index,
         dtype=float,
-    ).clip(upper=prix_max).round(2)
+    ).clip(prix_min, prix_max).round(2)
 
-    fige = df["maj"].astype(str).str.strip().str.lower() == "non"
-    a_verifier = df.index[prix.isna() & ~fige]
+    fige = result["maj"].fillna("").astype(str).str.strip().str.lower() == "non"
+    a_verifier = result.index[prix.isna() & ~fige]
     if len(a_verifier):
         logger.warning(
             "Prix laissé tel quel, vérifier Dispo, Libre, maj et les concurrents: "
             f"{describe_dates(a_verifier)}"
         )
-    df["Aroma"] = prix.where(prix.notna(), df["Aroma"])
-    return df
-
-
-def export_price(sheet_key, df):
-    export_values(sheet_key, df[["Aroma", "ecart_TO"]])
-
-
-if __name__ == "__main__":
-    sheet_key = "10vet57RQGSTB2SLOLhwJPehER9nU6gixURsYHv6NULU"
-    df = load_df(sheet_key)
-    calcul_price_df(df)
-    export_price(sheet_key, df)
+    result["prix"] = prix
+    return result

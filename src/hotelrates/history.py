@@ -1,7 +1,6 @@
 """Historique des prix, dans une base SQLite : un seul fichier, sans serveur.
 
-Le Google Sheet ne garde que le dernier prix de chaque nuit, et une nuit passée en disparaît.
-Ici chaque relevé s'ajoute aux précédents dans `prixhotel` (et l'état de mes nuits dans `etatnuit`),
+Chaque relevé s'ajoute aux précédents dans `prixhotel` (et l'état de mes nuits dans `etatnuit`),
 pour suivre les prix d'une année sur l'autre.
 
 L'automate et l'API écrivent, l'interface et l'API lisent. Les heures sont celles de Paris.
@@ -14,7 +13,6 @@ from sqlalchemy import func, insert
 from sqlmodel import select
 
 from .database import my_hotel, open_session, open_to_read
-from .limits import outliers, price_bounds
 from .models import EtatNuit, MY_SOURCES, PrixHotel, WUBOOK, WUBOOK_READ
 from .paths import db_path
 
@@ -36,7 +34,7 @@ def _moment(value):
 
 
 # --- Écriture, par l'automate et l'API ---
-# Un disque plein ou une base abîmée est signalé dans le journal, sans arrêter les prix.
+# Les prix déjà partis vers WuBook restent envoyés même si l'historique n'a pas pu s'écrire.
 never_blocks = logger.catch(message="Historique non enregistré")
 
 
@@ -63,31 +61,29 @@ def _price_row(read_at, night, hotel, price, source, adults=2):
     }
 
 
-def _competitor_rows(df, hotels, read_at):
-    """Prix d'un onglet du Sheet, sans les montants aberrants."""
-    prices = df.reindex(columns=list(hotels)).apply(pd.to_numeric, errors="coerce")
-    prices = prices.mask(outliers(prices))
-    return [
-        _price_row(read_at, night, hotel, price, "sheet")
-        for hotel in prices
-        for night, price in prices[hotel].dropna().items()
-    ]
+def save_competitor_price(night, hotel, price, source):
+    """Enregistre un prix concurrent (ou None si aucune offre) pour 2 adultes."""
+    return _save(prices=[_price_row(_now(), night, hotel, price, source)])
 
 
-def _my_rows(hotel, df, read_at):
-    """Mon prix (WuBook) et l'état (chambres, règle, événement) de chaque nuit d'un onglet du Sheet."""
-    numbers = df.reindex(columns=[hotel, "Libre", "Dispo"]).apply(pd.to_numeric, errors="coerce")
-    numbers[hotel] = numbers[hotel].clip(*price_bounds()).round(2)
-    texts = df.reindex(columns=["maj", "Evenement"])
+def save_prices_by_adults(night, readings):
+    """`readings` : [(nom court, adultes, prix)] relevés sur Xotelo. Prix None : aucune offre."""
+    read_at = _now()
+    rows = [_price_row(read_at, night, hotel, price, "xotelo", adults) for hotel, adults, price in readings]
+    return _save(prices=rows)
+
+
+def _my_night_rows(nuits, hotel, read_at):
+    """Mon prix envoyé et l'état (chambres, règle, événement) des nuits à venir."""
     prices, nights = [], []
-    for night in df.index:
-        price, free, rooms = numbers.loc[night]
-        free = None if pd.isna(free) else int(free)
-        rooms = None if pd.isna(rooms) else int(rooms)
-        maj, event = map(cell_text, texts.loc[night])
-        if not pd.isna(price):
+    for night, row in nuits.iterrows():
+        price = row["prix"] if "prix" in nuits.columns else None
+        free = None if pd.isna(row.get("libre")) else int(row["libre"])
+        rooms = None if pd.isna(row.get("dispo")) else int(row["dispo"])
+        maj, event = cell_text(row.get("maj")), cell_text(row.get("event"))
+        if price is not None and not pd.isna(price):
             prices.append(_price_row(read_at, night, hotel, price, WUBOOK))
-        if not pd.isna(price) or any(value is not None for value in (free, rooms, maj, event)):
+        if (price is not None and not pd.isna(price)) or any(value is not None for value in (free, rooms, maj, event)):
             nights.append({
                 "releve_le": read_at, "nuit": _day(night), "hotel": hotel,
                 "libre": free, "dispo": rooms, "maj": maj, "evenement": event,
@@ -96,62 +92,7 @@ def _my_rows(hotel, df, read_at):
 
 
 @never_blocks
-def save_competitor_price(night, hotel, price, source):
-    """Enregistre un prix concurrent (ou None si aucune offre) pour 2 adultes."""
-    return _save(prices=[_price_row(_now(), night, hotel, price, source)])
-
-
-@never_blocks
-def save_prices_by_adults(night, readings):
-    """`readings` : [(colonne du Sheet, adultes, prix)] relevés sur Xotelo. Prix None : aucune offre."""
-    read_at = _now()
-    rows = [_price_row(read_at, night, hotel, price, "xotelo", adults) for hotel, adults, price in readings]
-    return _save(prices=rows)
-
-
-@never_blocks
-def save_sheet_prices(df, hotels):
-    """Reprend les prix du Sheet, pour les nuits et les hôtels encore absents de l'historique.
-
-    Un couple (nuit, hôtel) qui n'a qu'un relevé sans offre est déjà connu.
-    Leur date de relevé n'est pas connue : c'est celle de la reprise qui est notée.
-    """
-    with open_to_read() as connection:
-        statement = (
-            select(PrixHotel.nuit, PrixHotel.hotel)
-            .where(PrixHotel.adulte == 2, PrixHotel.source.not_in(MY_SOURCES))
-            .distinct()
-        )
-        known = {(night, hotel) for night, hotel in connection.execute(statement)}
-    rows = _competitor_rows(df, hotels, _now())
-    return _save(prices=[row for row in rows if (row["nuit"], row["hotel"]) not in known])
-
-
-@never_blocks
-def save_copy(df, hotels, day):
-    """Reprend une ancienne copie du Sheet : ce qui était connu le jour `day`."""
-    read_at = _start_of(day)
-    prices, nights = _my_rows(my_hotel().short, df, read_at)
-    return _save(prices=_competitor_rows(df, hotels, read_at) + prices, nights=nights)
-
-
-def has_copy(day):
-    """Vrai si la copie de ce jour est déjà dans l'historique."""
-    with open_to_read() as connection:
-        statement = (
-            select(PrixHotel.nuit)
-            .where(
-                PrixHotel.hotel == my_hotel().short,
-                PrixHotel.source == WUBOOK,
-                PrixHotel.releve_le == _start_of(day),
-            )
-            .limit(1)
-        )
-        return connection.execute(statement).first() is not None
-
-
-@never_blocks
-def save_my_prices(df):
+def save_my_nights(nuits):
     """Les nuits à venir dont le prix envoyé à WuBook, ou les chambres libres, la règle ou l'événement, a changé."""
     today = pd.Timestamp.now().normalize()
     hotel = my_hotel().short
@@ -181,7 +122,7 @@ def save_my_prices(df):
                 .group_by(EtatNuit.nuit)
             )
         }
-    prices, nights = _my_rows(hotel, df[df.index >= today], _now())
+    prices, nights = _my_night_rows(nuits[nuits.index >= today], hotel, _now())
     return _save(
         prices=[row for row in prices if row["prix"] != last_price.get(row["nuit"])],
         nights=[
@@ -228,10 +169,10 @@ def add_prices(rows):
 
 
 def cell_text(value):
-    """Texte d'une cellule, None si elle est vide. Sheets renvoie 25 ou 25.0 pour « 25 »."""
+    """Texte d'une règle ou d'une note, None si elle est vide."""
     if isinstance(value, (int, float)) and not pd.isna(value):
         return f"{value:g}"
-    return None if pd.isna(value) else str(value).strip() or None
+    return None if value is None or pd.isna(value) else str(value).strip() or None
 
 
 # --- Lecture ---

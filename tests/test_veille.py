@@ -9,8 +9,9 @@ import pandas as pd
 
 sys.path[:0] = [str(Path(__file__).resolve().parents[1] / "src"), str(Path(__file__).parent)]
 
-from fakes import FakeWorksheet, captured_logs, data_folder, night, use_hotels, use_worksheets
+from fakes import captured_logs, change_settings, data_folder, fill_readings, night, use_hotels
 from hotelrates import database, history, scheduler, veille_competitive
+from hotelrates.nights import calendar
 from hotelrates.models import Hotel
 from hotelrates.scraper import scrape_agoda, scrape_trip, xotelo
 from hotelrates.scraper.scrape_trip import parse_euros
@@ -18,67 +19,84 @@ from hotelrates.scraper.scrape_trip import parse_euros
 HOTELS = {"LaPoste": "g1-d1", "IbisCannes": "g1-d2", "IbisMouans": "g1-d3"}
 
 
-class SheetTests(unittest.TestCase):
+class ReadingTests(unittest.TestCase):
     def setUp(self):
         self.enterContext(data_folder())
-        self.feuille1 = FakeWorksheet("Feuille1", [
-            ["  ", "maj", "LaPoste", "IbisCannes", "IbisMouans"],
-            [night(-1), "", "", "", ""],
-            [night(0), "", 70, 80, 90],
-            [night(1), "", 71, 81, 91],
-        ])
         self.enterContext(use_hotels(**HOTELS))
-        self.enterContext(use_worksheets(self.feuille1))
-        self.before = [list(row) for row in self.feuille1.grid]
+        veille_competitive._attempts.clear()
+        database.fill_database()
+        change_settings(jours_vente=5, jours_suivis=5)
 
     def fetch(self, price, source="xotelo"):
         return patch.object(veille_competitive, "fetch_price", return_value=(price, source))
 
-    def test_a_failed_refresh_keeps_the_known_price(self):
+    def test_a_failed_refresh_records_nothing(self):
         with self.fetch(0, None):
-            scheduler.schedule_update_random_price("key", 30)
-            scheduler.schedule_find_price_today("key")
-        self.assertEqual(self.feuille1.grid, self.before)
+            scheduler.update_oldest_price(5)
+            scheduler.find_price_today()
         self.assertTrue(history.competitor_prices().empty)
 
-    def test_no_offer_records_null_and_keeps_the_sheet_unchanged(self):
+    def test_no_offer_records_null(self):
         with self.fetch(None, "xotelo"):
-            scheduler.schedule_find_price_today("key")
-        self.assertEqual(self.feuille1.grid, self.before)
+            scheduler.find_price_today()
         found = history.competitor_prices()
         self.assertEqual(sorted(found["hotel"]), ["IbisCannes", "IbisMouans", "LaPoste"])
         self.assertTrue(found["prix"].isna().all())
         self.assertEqual(found["source"].unique().tolist(), ["xotelo"])
 
-    def test_only_the_refreshed_price_is_written(self):
+    def test_only_the_oldest_pair_is_refreshed(self):
+        nights = calendar(5)
+        fill_readings(nights, list(HOTELS), 70)
+        with database.open_session() as session:
+            session.connection().exec_driver_sql(
+                "UPDATE prixhotel SET releve_le = '2026-01-01 10:00:00' WHERE nuit = ? AND hotel = 'IbisCannes'",
+                (nights[2].strftime("%Y-%m-%d"),),
+            )
         with self.fetch(99) as fetch:
-            scheduler.schedule_update_random_price("key", 1)
-        self.assertEqual(len(self.feuille1.written), 1)
-        self.assertEqual(fetch.call_args.args[2].strftime("%d/%m/%Y"), night(0))
-        self.assertIn(99, self.feuille1.grid[2])
+            scheduler.update_oldest_price(5)
+        self.assertEqual(fetch.call_args.args[0], "IbisCannes")
+        self.assertEqual(pd.Timestamp(fetch.call_args.args[2]).normalize(), nights[2])
 
     def test_today_is_refreshed_for_every_hotel(self):
         with self.fetch(99):
-            scheduler.schedule_find_price_today("key")
-        self.assertEqual(self.feuille1.grid[2], [night(0), "", 99, 99, 99])
-        self.assertEqual(self.feuille1.grid[3], self.before[3])
+            scheduler.find_price_today()
+        found = history.competitor_prices(calendar(1)[0], calendar(1)[0])
+        self.assertEqual(sorted(found["prix"].tolist()), [99, 99, 99])
 
-    def test_blank_and_absurd_prices_are_fetched_again(self):
-        for value in ("", 4545):
-            self.feuille1.grid[3][3] = value
-            with self.fetch(82):
-                scheduler.schedule_fill_one_missing_price_random("key")
-            self.assertEqual(self.feuille1.grid, self.before[:3] + [[night(1), "", 71, 82, 91]])
+    def test_missing_and_absurd_prices_are_fetched_again(self):
+        nights = calendar(5)
+        fill_readings(nights, list(HOTELS), 70)
+        history.save_competitor_price(nights[1], "IbisCannes", 4545, "xotelo")
+        with self.fetch(82) as fetch:
+            scheduler.fill_missing_price()
+        self.assertEqual(fetch.call_args.args[0], "IbisCannes")
 
     def test_nothing_is_fetched_when_nothing_is_missing(self):
-        with self.fetch(99) as fetch:
-            scheduler.schedule_fill_one_missing_price_random("key")
+        fill_readings(calendar(5), list(HOTELS), 70)
+        with self.fetch(99) as fetch, captured_logs() as logs:
+            scheduler.fill_missing_price()
         fetch.assert_not_called()
+        self.assertTrue(any("Aucun prix manquant" in line for line in logs), logs)
 
-    def test_a_new_hotel_gets_its_column(self):
-        with use_hotels(**HOTELS, Casabella="g1-d4"), self.fetch(99):
-            scheduler.schedule_find_price_today("key")
-        self.assertEqual(self.feuille1.column("Casabella")[night(0)], 99)
+    def test_a_failed_pair_does_not_starve_the_queue(self):
+        calls = []
+
+        def fetch(hotel, tr_key, night):
+            calls.append((pd.Timestamp(night).normalize(), hotel))
+            return (0, None) if hotel == "LaPoste" and pd.Timestamp(night).normalize() == calendar(5)[0] else (80, "xotelo")
+
+        with patch.object(veille_competitive, "fetch_price", fetch):
+            scheduler.update_oldest_price(5)
+            scheduler.update_oldest_price(5)
+        self.assertNotEqual(calls[1], calls[0])
+
+    def test_a_new_hotel_is_followed(self):
+        from hotelrates.models import Hotel
+        with database.open_session() as session:
+            session.add(Hotel(id="casabella", name="Casabella", short="Casabella", id_tripadvisor="g1-d4", concurrent=True))
+        with self.fetch(99):
+            scheduler.find_price_today()
+        self.assertIn("Casabella", set(history.competitor_prices()["hotel"]))
 
 
 class SourceTests(unittest.TestCase):
@@ -106,7 +124,7 @@ class SourceTests(unittest.TestCase):
                 captured_logs(),
             ):
                 self.assertEqual(veille_competitive.fetch_price("LaPoste", "g1380878-d2184159", day), (0, None))
-                veille_competitive.find_price({"LaPoste": "g1380878-d2184159"}, day)
+                veille_competitive.find_price(day, ["LaPoste"])
         self.assertTrue(history.competitor_prices().empty)
 
     def test_xotelo_no_offer_records_null_when_other_sources_find_nothing(self):
@@ -117,8 +135,8 @@ class SourceTests(unittest.TestCase):
             patch.object(veille_competitive, "_trip_price", return_value=0),
         ):
             self.assertEqual(veille_competitive.fetch_price("LaPoste", "g1380878-d2184159", day), (None, "xotelo"))
-            df = veille_competitive.find_price({"LaPoste": "g1380878-d2184159"}, day)
-        self.assertTrue(pd.isna(df.loc[pd.Timestamp(day), "LaPoste"]))
+            saved = veille_competitive.find_price(day, ["LaPoste"])
+        self.assertEqual(saved, 1)
         found = history.competitor_prices(day, day, "LaPoste")
         self.assertEqual(len(found), 1)
         self.assertTrue(pd.isna(found["prix"].iloc[0]))

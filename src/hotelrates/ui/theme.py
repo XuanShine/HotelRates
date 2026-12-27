@@ -4,8 +4,8 @@ from datetime import datetime
 
 from nicegui import app, run, ui
 
-from .. import config, journal
-from ..clients import read_clients
+from .. import journal
+from ..database import ask_update, my_hotel
 from . import data
 
 COLORS = {
@@ -138,16 +138,7 @@ def legend(entries):
 
 @contextmanager
 def frame(path, wide=False):
-    """En-tête et zone centrale d'une page. Donne le nom de l'hôtel et la clé de son Sheet."""
-    clients = read_clients()
-    name = app.storage.user.get("client")
-    name = name if name in clients else next(iter(clients))
-    sheet_key = clients[name]["key"]
-
-    def choose(event):
-        app.storage.user["client"] = event.value
-        ui.navigate.reload()
-
+    """En-tête et zone centrale d'une page."""
     def leave():
         app.storage.user.clear()
         ui.navigate.to("/login")
@@ -156,20 +147,17 @@ def frame(path, wide=False):
     with ui.header().classes("bg-white text-slate-800 border-b border-slate-200 items-center px-4 py-2 gap-x-4 max-sm:gap-x-2 gap-y-1"):
         with ui.row().classes("items-center gap-2 no-wrap"):
             ui.label("HotelRates").classes("text-base font-bold text-primary")
-            if len(clients) > 1:
-                ui.select(list(clients), value=name, on_change=choose).props("dense borderless")
-            else:
-                ui.label(name).classes("muted")
+            ui.label(my_hotel().name).classes("muted")
         with ui.element("nav").classes("flex flex-wrap gap-1 max-xl:order-2 max-xl:w-full"):
             _links(PAGES, path)
             _menu("Paramètres", "settings", SETTINGS_PAGES, path)
         ui.space()
-        Automation(sheet_key)
+        Automation()
         with ui.button(icon="logout", on_click=leave).props("flat round dense color=info aria-label=Déconnexion"):
             ui.tooltip("Déconnexion")
     width = "max-w-[1800px]" if wide else "max-w-[1200px]"
     with ui.column().classes(f"w-full {width} mx-auto gap-4"):
-        yield name, sheet_key
+        yield
 
 
 def _menu(label, icon, pages, current):
@@ -190,10 +178,9 @@ def _links(pages, current):
 class Automation:
     """État de l'automate, et bouton qui lui demande une mise à jour immédiate."""
 
-    requests = {}  # {clé du Sheet: heure de la demande}, commun à toutes les pages ouvertes
+    requests = None  # heure de la demande, commune à toutes les pages ouvertes
 
-    def __init__(self, sheet_key):
-        self.sheet_key = sheet_key
+    def __init__(self):
         self.level = "unknown"
         self.status = ui.link(target="/automate").classes("no-underline max-sm:order-1 max-sm:w-full").mark("automation")
         self.button = ui.button("Mettre à jour", icon="refresh", on_click=self.request)
@@ -204,33 +191,33 @@ class Automation:
 
     async def refresh(self):
         entries = await run.io_bound(journal.read_entries)
-        self.level, title, detail = data.automation_status(entries, data.last_sheet(self.sheet_key))
+        self.level, title, detail = data.automation_status(entries)
         self.status.clear()
         with self.status, pill(self.level, title):
             if detail:
                 ui.tooltip(detail)
 
-        asked = self.requests.get(self.sheet_key)
+        asked = Automation.requests
         answer = asked and data.update_answer(entries, asked)
         if answer:
             level, message = answer
             ui.notify(message, type={"ok": "positive", "error": "negative"}.get(level, level))
-            self.requests.pop(self.sheet_key, None)
-        waiting = self.sheet_key in self.requests
+            Automation.requests = None
+        waiting = Automation.requests is not None
         self.button.text = "En attente" if waiting else "Mettre à jour"
         self.button.set_enabled(not waiting)
 
     async def request(self):
         self.button.disable()
         try:
-            await run.io_bound(config.request_update, self.sheet_key)
+            await run.io_bound(ask_update)
         except Exception as error:
             ui.notify(f"Demande non envoyée. {data.explain(error)}.", type="negative")
             self.button.enable()
             return
-        self.requests[self.sheet_key] = datetime.now()
+        Automation.requests = datetime.now()
         if self.level == "error":
             ui.notify("Demande enregistrée. L'automate la traitera quand il refonctionnera.", type="warning")
         else:
-            ui.notify("Demande envoyée. L'automate s'en occupe dans les 2 minutes.", type="positive")
+            ui.notify("Demande envoyée. L'automate s'en occupe dans la minute.", type="positive")
         await self.refresh()

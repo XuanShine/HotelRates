@@ -149,8 +149,8 @@ def add_prices(
 ):
     """Ajoute de 1 à 1 000 relevés de prix dans l'historique.
 
-    Le prix ajouté entre dans l'historique et dans les pages de l'interface, mais pas dans le calcul de mes prix
-    (qui lit toujours le Google Sheet). Un prix `null` enregistre une absence d'offre (hôtel complet ou fermé).
+    Le prix d'un concurrent pour 2 adultes compte désormais dans le calcul de mes prix.
+    Un prix `null` enregistre une absence d'offre (hôtel complet ou fermé).
     """
     known = {hotel.short for hotel in read_hotels()}
     unknown = sorted({item.hotel for item in prices if item.hotel not in known})

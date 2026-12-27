@@ -87,17 +87,6 @@ def parse_args() -> argparse.Namespace:
         action="store_true",
         help="Lance Chromium en mode headless.",
     )
-    parser.add_argument(
-        "--update-sheet",
-        action="store_true",
-        help="Met à jour Feuille1 (hôtels hors Aroma) pour les N prochains jours.",
-    )
-    parser.add_argument(
-        "--days",
-        type=int,
-        default=10,
-        help="Nombre de jours à écrire avec --update-sheet (défaut: 10).",
-    )
     return parser.parse_args()
 
 
@@ -353,70 +342,6 @@ def hotel_price(
         return _price_on_page(page, name, ville, checkin, checkout)
 
 
-def update_sheet_prices(days: int = 10, sheet_key: str | None = None, headless: bool = True) -> None:
-    """Écrit les prix Agoda des hôtels suivis (avec une ville) pour les `days` prochains jours."""
-    import os
-
-    import gspread
-    import yaml
-
-    from hotelrates.adapters import sheets as ss
-    from hotelrates.database import read_hotels
-    from hotelrates.limits import MAX_COMPETITOR_PRICE
-    from hotelrates.paths import REPO_ROOT
-
-    if sheet_key is None:
-        with open(os.path.join(REPO_ROOT, "clients.yml"), "r") as handle:
-            sheet_key = yaml.safe_load(handle)["Aroma"]["key"]
-
-    worksheet = ss.open_worksheet(sheet_key, "Feuille1")
-    headers = worksheet.row_values(1)
-    date_labels = worksheet.col_values(1)
-    columns = {header: index for index, header in enumerate(headers, start=1) if header.strip()}
-    hotels = [hotel for hotel in read_hotels() if not hotel.mon_hotel and hotel.ville and hotel.short in columns]
-
-    start = date.today()
-    nights = [start + timedelta(days=offset) for offset in range(days)]
-    cells = []
-    missing = []
-
-    with _browser_page(headless=headless) as page:
-        for night in nights:
-            label = night.strftime("%d/%m/%Y")
-            try:
-                row = date_labels.index(label) + 1
-            except ValueError:
-                missing.append(f"{label}: ligne absente")
-                continue
-            found: dict[str, HotelPrice] = {}
-            try:
-                for hotel in hotels:
-                    card = _price_on_page(page, hotel.name, hotel.ville, night, night + timedelta(days=1))
-                    if card is not None:
-                        found[hotel.short] = card
-                    time.sleep(1.2)
-            except RuntimeError as exc:
-                print(f"{label} arrêté: {exc}", file=sys.stderr)
-                break
-            for short, card in found.items():
-                price = int(card.price_eur)
-                if not 0 < price <= MAX_COMPETITOR_PRICE:
-                    continue
-                cells.append(gspread.Cell(row=row, col=columns[short], value=price))
-                print(f"{label} {short} {price} ({card.name})", flush=True)
-            if cells:
-                worksheet.update_cells(cells, value_input_option="USER_ENTERED")
-                print(f"{len(cells)} cellules écrites.", flush=True)
-                cells = []
-            absent = [hotel.short for hotel in hotels if hotel.short not in found]
-            if absent:
-                missing.append(f"{label}: {', '.join(absent)}")
-            time.sleep(2)
-
-    if missing:
-        print("Sans prix: " + " | ".join(missing))
-
-
 def scrape_agoda(
     ville: str,
     checkin: date,
@@ -444,19 +369,8 @@ def write_csv(path: str, hotels: list[HotelPrice]) -> None:
 def main() -> None:
     args = parse_args()
 
-    if args.update_sheet:
-        if args.days <= 0:
-            print("--days doit être > 0.", file=sys.stderr)
-            sys.exit(1)
-        try:
-            update_sheet_prices(days=args.days, headless=True)
-        except Exception as exc:
-            print(f"Erreur: {exc}", file=sys.stderr)
-            sys.exit(1)
-        return
-
     if not args.checkin:
-        print("--checkin est requis sans --update-sheet.", file=sys.stderr)
+        print("--checkin est requis.", file=sys.stderr)
         sys.exit(1)
 
     try:

@@ -10,12 +10,10 @@ from . import veille_competitive
 from . import internetPrice
 from . import dispo
 from . import price
-from . import config
 from . import history
 from . import journal
-from .adapters import sheets
-from .clients import read_clients
-from .database import fill_database, read_settings
+from . import nights
+from .database import fill_database, read_settings, take_requests
 
 from loguru import logger
 
@@ -69,52 +67,29 @@ def catch_exceptions(job_func):
 
 
 @catch_exceptions
-def start_history(sheet_key, copies=None):
-    """Reprend dans l'historique le Sheet, puis ses anciennes copies : {onglet: jour de la copie}."""
-    logger.info(f"start_history... (key: {sheet_key})")
-    df, trip_key = veille_competitive.load_df_and_concurrents(sheet_key)
-    saved = history.save_sheet_prices(df, trip_key)
-    logger.info(f"{saved} price(s) taken from the Sheet")
-    for tab, day in (copies or {}).items():
-        if not history.has_copy(day):
-            saved = history.save_copy(sheets.load_df(sheet_key, tab), trip_key, day)
-            logger.info(f"{saved} row(s) taken from {tab}, copied on {day}")
-    logger.info("start_history... DONE")
+def fill_missing_price():
+    logger.info("fill_missing_price...")
+    veille_competitive.fill_missing_price()
+    logger.info("fill_missing_price... DONE")
+
 
 @catch_exceptions
-def schedule_fill_one_missing_price_random(sheet_key):
-    logger.info(f"fill_one_missing_price_random... (key:{sheet_key})")
-    df, trip_key = veille_competitive.load_df_and_concurrents(sheet_key)
-    prices = veille_competitive.fill_one_missing_price(df, trip_key, random=True)
-    sheets.export_values(sheet_key, prices)
-    logger.info("fill_one_missing_price_random... DONE")
-    
-@catch_exceptions
-def schedule_fill_one_missing_price(sheet_key):
-    logger.info(f"fill_one_missing_price... (key:{sheet_key})")
-    df, trip_key = veille_competitive.load_df_and_concurrents(sheet_key)
-    prices = veille_competitive.fill_one_missing_price(df, trip_key, random=False)
-    sheets.export_values(sheet_key, prices)
-    logger.info("fill_one_missing_price... DONE")
+def update_oldest_price(days):
+    logger.info(f"update_oldest_price... (days:{days})")
+    veille_competitive.update_oldest_price(days)
+    logger.info("update_oldest_price... DONE")
+
 
 @catch_exceptions
-def schedule_find_price_today(sheet_key):
-    logger.info(f"find_price_today... (key: {sheet_key})")
-    _, trip_key = veille_competitive.load_df_and_concurrents(sheet_key)
-    sheets.export_values(sheet_key, veille_competitive.find_price(trip_key))
+def find_price_today():
+    logger.info("find_price_today...")
+    count = veille_competitive.find_price()
+    logger.info(f"{count} reading(s) saved")
     logger.info("find_price_today... DONE")
 
-@catch_exceptions
-def schedule_update_random_price(sheet_key, days):
-    logger.info(f"update_random_price... (key:{sheet_key}, days:{days})")
-    df, trip_key = veille_competitive.load_df_and_concurrents(sheet_key)
-    prices = veille_competitive.update_random_price(df, trip_key, days)
-    sheets.export_values(sheet_key, prices)
-    logger.info("update_random_price... DONE")
-
 
 @catch_exceptions
-def schedule_update_prices_by_adults(days):
+def update_prices_by_adults(days):
     logger.info(f"update_prices_by_adults... (days:{days})")
     night, count = veille_competitive.update_prices_by_adults(days)
     logger.info(f"{count} reading(s) saved for {night:%Y-%m-%d}")
@@ -122,7 +97,7 @@ def schedule_update_prices_by_adults(days):
 
 
 @catch_exceptions
-def schedule_read_my_prices(days):
+def read_my_prices(days):
     logger.info(f"read_my_prices... (days:{days})")
     count = history.save_read_prices(internetPrice.read_my_prices(days))
     logger.info(f"{count} price change(s) read from WuBook")
@@ -130,70 +105,27 @@ def schedule_read_my_prices(days):
 
 
 @catch_exceptions
-def yield_revenue(sheet_key):
-    # TODO
-    logger.info(f"yield_revenue... (key: {sheet_key})")
-    # Ajout des dispo
-    get_disponibilite(sheet_key)
-    
-    # Calcul du prix
-    df = sheets.load_df(sheet_key)
-    price.calcul_price_df(df)
-    price.export_price(sheet_key, df)
-    
-    # Mise à jour des prix sur ChannelManager
-    upload_price(sheet_key)
-    history.save_my_prices(df)
+def yield_revenue():
+    logger.info("yield_revenue...")
+    # Toute erreur avant l'envoi arrête le cycle.
+    loaded = nights.load_nights(dispo.free_rooms())
+    releves = history.public_prices(loaded.index[0], loaded.index[-1], adults=2)
+    computed = price.calcul_prix(loaded, price.prix_concurrents(releves, loaded.index))
+    internetPrice.send_prices(computed["prix"])
+    history.save_my_nights(computed)
     logger.info("yield_revenue... DONE")
 
 
-# Sans @catch_exceptions, comme upload_price : un échec doit arrêter yield_revenue.
-def get_disponibilite(sheet_key):
-    # TODO
-    logger.info(f"get_disponibilite... (key: {sheet_key})")
-    df = sheets.load_df(sheet_key)
-    df_dispo = dispo.get_df_dispo()
-    df = dispo.add_dispo_to_df(df, df_dispo)
-    dispo.export_dispo(sheet_key, df)
-    logger.info("get_disponibilite... DONE")
-
-
-def upload_price(sheet_key):
-    # TODO
-    logger.info(f"upload_price... (key: {sheet_key})")
-    df = sheets.load_df(sheet_key, "Feuille2")
-    internetPrice.upload_prices_df(df)
-    logger.info("upload_price... DONE")
-    
 @catch_exceptions
-def watch_config(sheet_key, data_client):
-    try:
-        config_data = config.load_config(sheet_key)
-    except sheets.UNREACHABLE as e:
-        logger.debug(f"Sheets unreachable while loading config for key {sheet_key}: {e}")
-        logger.info("Sheets unreachable in watch_config, skipping this run...")
+def watch_requests():
+    """Si une mise à jour a été demandée, relève ce soir, recalcule et relit WuBook."""
+    if not take_requests():
         return
-    if config_data.loc["update_go", "value"]:
-        logger.info(f"UPDATE_GO... (key: {sheet_key})")
-        
-        if data_client.get("veille"):
-            schedule_find_price_today(sheet_key)
-        if data_client.get("calcul") and data_client.get("channelManager") and data_client.get("dispo"):    
-            yield_revenue(sheet_key)
-            schedule_read_my_prices(read_settings().jours_suivis)
-            
-        config.reset_update_go(config_data)
-        config.export_config(sheet_key, config_data)
-        logger.info("UPDATE_GO... DONE")
-
-@catch_exceptions
-def cleanup(sheet_key):
-    # TODO: rajouter des dates
-    logger.info(f"cleanup... (key: {sheet_key})")
-    removed = sheets.remove_past_rows(sheet_key)
-    logger.info(f"cleanup... DONE ({removed} past night(s) removed)")
-
-
+    logger.info("UPDATE_GO...")
+    find_price_today()
+    yield_revenue()
+    read_my_prices(read_settings().jours_suivis)
+    logger.info("UPDATE_GO... DONE")
 
 
 # Tâches dont la fréquence se choisit dans l'interface, page Autres paramètres.
@@ -209,37 +141,26 @@ def watch_settings():
     if settings.model_dump() == _applied_settings:
         return
     schedule.clear(ADJUSTABLE)
-    clients = read_clients()
-    for data_client in clients.values():
-        key = data_client["key"]
-        if data_client.get("veille"):
-            shortest, longest = (max(1, round(settings.minutes_prix_manquant * ratio)) for ratio in (0.7, 1.3))
-            schedule.every(shortest).to(longest).minutes.do(schedule_fill_one_missing_price_random, key).tag(ADJUSTABLE)
-            schedule.every().day.at(settings.heure_ce_soir).do(schedule_find_price_today, key).tag(ADJUSTABLE)
-            schedule.every(settings.minutes_releve).minutes.do(
-                schedule_update_random_price, key, settings.jours_suivis
-            ).tag(ADJUSTABLE)
-        if data_client.get("calcul") and data_client.get("channelManager") and data_client.get("dispo"):
-            schedule.every(settings.minutes_calcul).minutes.do(yield_revenue, key).tag(ADJUSTABLE)
-    if any(data_client.get("channelManager") for data_client in clients.values()):
-        schedule.every(settings.minutes_calcul).minutes.do(
-            schedule_read_my_prices, settings.jours_suivis
-        ).tag(ADJUSTABLE)
-    if any(data_client.get("veille") for data_client in clients.values()):
-        schedule.every(settings.minutes_adultes).minutes.do(
-            schedule_update_prices_by_adults, settings.jours_suivis
-        ).tag(ADJUSTABLE)
+    shortest, longest = (max(1, round(settings.minutes_prix_manquant * ratio)) for ratio in (0.7, 1.3))
+    schedule.every(shortest).to(longest).minutes.do(fill_missing_price).tag(ADJUSTABLE)
+    schedule.every().day.at(settings.heure_ce_soir).do(find_price_today).tag(ADJUSTABLE)
+    schedule.every(settings.minutes_releve).minutes.do(
+        update_oldest_price, settings.jours_suivis
+    ).tag(ADJUSTABLE)
+    schedule.every(settings.minutes_calcul).minutes.do(yield_revenue).tag(ADJUSTABLE)
+    schedule.every(settings.minutes_calcul).minutes.do(
+        read_my_prices, settings.jours_suivis
+    ).tag(ADJUSTABLE)
+    schedule.every(settings.minutes_adultes).minutes.do(
+        update_prices_by_adults, settings.jours_suivis
+    ).tag(ADJUSTABLE)
     _applied_settings = settings.model_dump()
     logger.info(f"Settings applied: {settings.model_dump_json(exclude={'id'})}")
 
 
-def load_clients():
+def plan_jobs():
     fill_database()
-    for data_client in read_clients().values():
-        if data_client.get("veille"):
-            start_history(data_client["key"], data_client.get("copies"))
-        schedule.every(2).minutes.do(watch_config, data_client["key"], data_client)
-        schedule.every().day.at("00:05").do(cleanup, data_client["key"])
+    schedule.every(10).seconds.do(watch_requests)
     watch_settings()
     schedule.every(1).minutes.do(watch_settings)
 
@@ -273,16 +194,15 @@ def run_due_jobs():
 def main():
     setup_logging()
     logger.info("Before Scheduler")
-    sheets.get_client()  # des identifiants Google absents ou invalides arrêtent tout de suite
-    load_clients()
+    plan_jobs()
     logger.info("Scheduler started...")
     while True:
-        # Network calls are bounded (WuBook XML-RPC, Google Sheets), and a
+        # Network calls are bounded (WuBook XML-RPC), and a
         # failed job must not stop the jobs that are also due.
         run_due_jobs()
         # Wait 1 second to avoid using 100% CPU
         time.sleep(1)
-    
+
 if __name__ == "__main__":
 
     main()

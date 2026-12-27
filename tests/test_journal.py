@@ -11,7 +11,7 @@ sys.path[:0] = [str(Path(__file__).resolve().parents[1] / "src"), str(Path(__fil
 
 from loguru import logger
 
-from fakes import FakeWorksheet, data_folder, night, use_hotels, use_worksheets
+from fakes import data_folder, use_hotels
 from hotelrates import journal, scheduler, veille_competitive
 from hotelrates.wubook_api import WubookError
 
@@ -36,22 +36,20 @@ class JournalTests(unittest.TestCase):
             self.assertEqual(journal.read_entries(), [])
 
     def test_success_and_failure_of_a_job(self):
-        sheet = FakeWorksheet("Feuille1", [["  ", "maj", "LaPoste"], [night(0), "", 70]])
-        with self.scheduler_logs(), use_worksheets(sheet), use_hotels(LaPoste="g1-d1"):
+        with self.scheduler_logs(), use_hotels(LaPoste="g1-d1"):
             with patch.object(veille_competitive, "fetch_price", return_value=(75, "xotelo")):
-                scheduler.schedule_find_price_today("key")
+                scheduler.find_price_today()
             with patch.object(veille_competitive, "fetch_price", side_effect=WubookError("page introuvable")):
-                scheduler.schedule_update_random_price("key", 30)
-            scheduler.cleanup("key")
+                scheduler.update_oldest_price(30)
 
         entries = journal.read_entries()
         states = journal.job_states(entries)
-        self.assertEqual(set(states), {"find_price_today", "update_random_price", "cleanup"})
-        self.assertEqual([states[name]["ok"] for name in ("find_price_today", "update_random_price")], [True, False])
+        self.assertEqual(set(states), {"find_price_today", "update_oldest_price"})
+        self.assertEqual([states[name]["ok"] for name in ("find_price_today", "update_oldest_price")], [True, False])
         self.assertLess(datetime.now() - states["find_price_today"]["done"], timedelta(minutes=1))
         self.assertNotIn("failed", states["find_price_today"])
-        self.assertNotIn("done", states["update_random_price"])
-        self.assertEqual(states["update_random_price"]["reason"], "WubookError: page introuvable")
+        self.assertNotIn("done", states["update_oldest_price"])
+        self.assertEqual(states["update_oldest_price"]["reason"], "WubookError: page introuvable")
         error, = [entry for entry in entries if entry["level"] == "ERROR"]
         self.assertIn("Traceback", error["details"])
 

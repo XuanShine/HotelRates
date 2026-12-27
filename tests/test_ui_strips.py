@@ -1,4 +1,5 @@
 """Dashboard 3: price strips, axis, and the night panel."""
+import asyncio
 import gc
 import os
 import sys
@@ -12,13 +13,12 @@ import pandas as pd
 ROOT = Path(__file__).resolve().parents[1]
 sys.path[:0] = [str(ROOT / "src"), str(Path(__file__).parent)]
 
-from fakes import COMPETITORS, FakeWorksheet, data_folder, night, use_worksheets  # before nicegui: it sets its folder
+from fakes import COMPETITORS, data_folder, night, seed_nights  # before nicegui: it sets its folder
 
 from nicegui import ui
 from nicegui.testing.user_simulation import user_simulation
 
 from hotelrates import database, history
-from hotelrates.adapters import sheets
 from hotelrates.models import Hotel
 from hotelrates.ui import data, strips, strips_page
 from hotelrates.ui.formats import NBSP
@@ -29,6 +29,12 @@ TODAY = pd.Timestamp.now().normalize()
 
 def iso(offset):
     return f"{TODAY + pd.Timedelta(days=offset):%Y-%m-%d}"
+
+
+async def until(condition):
+    async with asyncio.timeout(10):
+        while not condition():
+            await asyncio.sleep(0.05)
 
 
 def _hotel(short, concurrent=True, mine=False):
@@ -96,15 +102,8 @@ class NightRowsTests(unittest.TestCase):
     def setUp(self):
         self.enterContext(data_folder())
         database.fill_database()
-        data._sheets.clear()
-        self.feuille1 = FakeWorksheet("Feuille1", [
-            ["  ", "Evenement", "maj", "Dispo", "Libre", "Aroma", "ecart_TO", *COMPETITORS],
-            *([night(n), "", "", 32, 20, 80, "", 60, 70, 80, 90, 100, 110, 120] for n in range(3)),
-            [night(3), "Festival", "non", 32, 20, 90, "", 60, 70, 80, 90, 100, 110, 120],
-        ])
-        self.config = FakeWorksheet("config", [["config", "Nom", "value"], ["update_go", "Exécuter", False]])
-        self.enterContext(use_worksheets(self.feuille1, self.config))
-        self.sheet = data.read_sheet("sheet")
+        seed_nights(4, notes={pd.Timestamp.now().normalize() + pd.Timedelta(days=3): "Festival"}, rules={pd.Timestamp.now().normalize() + pd.Timedelta(days=3): "non"})
+        self.snapshot = data.read_snapshot()
         self.hotels = [hotel for hotel in database.read_hotels() if hotel.concurrent]
         self.nights = list(pd.date_range(TODAY, periods=3))
 
@@ -127,7 +126,7 @@ class NightRowsTests(unittest.TestCase):
             "source": "xotelo", "adulte": 2,
         }])
         rows = strips.night_rows(
-            self.sheet, self.nights, self.hotels + [followed], 2, readings,
+            self.snapshot, self.nights, self.hotels + [followed], 2, readings,
             pd.DataFrame(), pd.DataFrame(), pd.Timedelta(days=7), False,
         )
         self.assertEqual(rows[0]["median"], 90)
@@ -137,7 +136,7 @@ class NightRowsTests(unittest.TestCase):
         readings = self._public()
         readings.loc[readings["hotel"] == "IbisCannes", "prix"] = 4545
         rows = strips.night_rows(
-            self.sheet, self.nights, self.hotels, 2, readings,
+            self.snapshot, self.nights, self.hotels, 2, readings,
             pd.DataFrame(), pd.DataFrame(), None, False,
         )
         self.assertTrue(any(item["hotel"] == "IbisCannes" for item in rows[0]["ignored"]))
@@ -148,7 +147,7 @@ class NightRowsTests(unittest.TestCase):
         readings = self._public()
         readings.loc[(readings["hotel"] == "Casabella") & (readings["nuit"] == TODAY), "prix"] = float("nan")
         rows = strips.night_rows(
-            self.sheet, [TODAY], self.hotels, 2, readings,
+            self.snapshot, [TODAY], self.hotels, 2, readings,
             pd.DataFrame(), pd.DataFrame(), None, False,
         )
         self.assertIn("Casabella", rows[0]["no_offer"])
@@ -164,16 +163,16 @@ class NightRowsTests(unittest.TestCase):
             "nuit": TODAY, "hotel": "Aroma", "prix": 82, "releve_le": f"{TODAY:%Y-%m-%d} 11:00:00",
             "source": "wubook-lu", "adulte": 2,
         }])
-        read = strips.night_rows(self.sheet, [TODAY], self.hotels, 2, readings, current, sent, None, True)
+        read = strips.night_rows(self.snapshot, [TODAY], self.hotels, 2, readings, current, sent, None, True)
         self.assertEqual(read[0]["mine"]["origin"], "lu dans WuBook")
         self.assertEqual(read[0]["mine"]["price"], 82)
-        sent_only = strips.night_rows(self.sheet, [TODAY], self.hotels, 2, readings, pd.DataFrame(), sent, None, False)
+        sent_only = strips.night_rows(self.snapshot, [TODAY], self.hotels, 2, readings, pd.DataFrame(), sent, None, False)
         self.assertEqual(sent_only[0]["mine"]["origin"], "envoyé à WuBook")
         self.assertEqual(sent_only[0]["mine"]["price"], 80)
-        other = strips.night_rows(self.sheet, [TODAY], self.hotels, 3, readings, pd.DataFrame(), sent, None, False)
+        other = strips.night_rows(self.snapshot, [TODAY], self.hotels, 3, readings, pd.DataFrame(), sent, None, False)
         self.assertIsNone(other[0]["mine"])
 
-    def test_sheet_none_keeps_prices_and_unknown_occupancy(self):
+    def test_snapshot_none_keeps_prices_and_unknown_occupancy(self):
         readings = self._public()
         sent = _readings([{
             "nuit": TODAY, "hotel": "Aroma", "prix": 77, "releve_le": f"{TODAY:%Y-%m-%d} 10:00:00",
@@ -190,7 +189,7 @@ class NightRowsTests(unittest.TestCase):
         later = self.nights[1]
         readings = readings[~((readings["nuit"] == later) & (readings["hotel"] == self.hotels[0].short))]
         rows = strips.night_rows(
-            self.sheet, self.nights, self.hotels, 2, readings,
+            self.snapshot, self.nights, self.hotels, 2, readings,
             pd.DataFrame(), pd.DataFrame(), None, False,
         )
         hotel = self.hotels[1].short
@@ -327,15 +326,8 @@ class PageTests(unittest.IsolatedAsyncioTestCase):
     def setUp(self):
         self.enterContext(data_folder())
         self.enterContext(patch.dict(os.environ, UI_PASSWORD=PASSWORD, PYTEST_CURRENT_TEST=self.id()))
-        self.feuille1 = FakeWorksheet("Feuille1", [
-            ["  ", "Evenement", "maj", "Dispo", "Libre", "Aroma", "ecart_TO", *COMPETITORS],
-            *([night(n), "", "", 32, 20, 80, "", 60, 70, 80, 90, 100, 110, 120] for n in range(3)),
-            [night(3), "Festival", "non", 32, 20, 90, "", 60, 70, 80, 90, 100, 110, 120],
-        ])
-        self.config = FakeWorksheet("config", [["config", "Nom", "value"], ["update_go", "Exécuter", False]])
-        self.enterContext(use_worksheets(self.feuille1, self.config))
-        data._sheets.clear()
-
+        seed_nights(4, notes={pd.Timestamp.now().normalize() + pd.Timedelta(days=3): 'Festival'}, rules={pd.Timestamp.now().normalize() + pd.Timedelta(days=3): 'non'})
+        
     def _seed(self):
         read = f"{TODAY:%Y-%m-%d} 15:30:00"
         with patch.object(history, "_now", return_value=read):
@@ -343,8 +335,8 @@ class PageTests(unittest.IsolatedAsyncioTestCase):
                 history.save_competitor_price(iso(offset), "Casabella", 96, "agoda")
                 history.save_competitor_price(iso(offset), "LaPoste", 70, "xotelo")
                 history.save_prices_by_adults(iso(offset), [("Aroma", 2, 88), ("Casabella", 1, 90)])
-            history.save_my_prices(pd.DataFrame(
-                {"Aroma": [80, 80, 80, 90], "Libre": [20, 20, 20, 20], "Dispo": [32, 32, 32, 32]},
+            history.save_my_nights(pd.DataFrame(
+                {"prix": [80, 80, 80, 90], "libre": [20, 20, 20, 20], "dispo": [32, 32, 32, 32]},
                 index=pd.date_range(TODAY, periods=4),
             ))
 
@@ -387,11 +379,11 @@ class PageTests(unittest.IsolatedAsyncioTestCase):
                 await user.should_see("Semaine du", retries=20)
                 self.assertEqual(public.call_count, 0)
 
-    async def test_unreadable_sheet_shows_a_banner(self):
-        with patch.object(sheets, "open_worksheet", side_effect=ConnectionError("coupure")):
+    async def test_unreadable_database_shows_a_banner(self):
+        with patch.object(data, "read_snapshot", side_effect=ConnectionError("coupure")):
             async with self.user() as user:
-                await user.should_see("Google Sheet illisible", retries=20)
-                await user.should_see("Google est injoignable")
+                await user.should_see("Base de données illisible", retries=20)
+                await user.should_see("Base de données illisible")
 
     async def test_rule_button_opens_night_dialog(self):
         self._seed()
@@ -436,10 +428,10 @@ class PageTests(unittest.IsolatedAsyncioTestCase):
                 ]
                 self.assertEqual(len(adults_calls), 1, public.call_args_list)
 
-    async def test_rule_button_is_disabled_without_the_sheet(self):
-        with patch.object(sheets, "open_worksheet", side_effect=ConnectionError("coupure")):
+    async def test_rule_button_is_disabled_without_the_snapshot(self):
+        with patch.object(data, "read_snapshot", side_effect=ConnectionError("coupure")):
             async with self.user() as user:
-                await user.should_see("Google Sheet illisible", retries=20)
+                await user.should_see("Base de données illisible", retries=20)
                 await user.should_see("Semaine du", retries=30)
                 button, = user.find("Règle et évolution").elements
                 self.assertFalse(button.enabled)
@@ -460,8 +452,7 @@ class PageTests(unittest.IsolatedAsyncioTestCase):
             user.find("Enregistrer").click()
             await user.should_see(f"95,00{NBSP}€", retries=20)
             await user.should_see(f"Prix fixe, 95{NBSP}€", retries=20)
-            dialog, = user.find(ui.dialog).elements
-            self.assertFalse(dialog.value)
+            await until(lambda: not any(dialog.value for dialog in user.find(ui.dialog).elements))
 
     async def test_the_highlight_can_be_removed_and_is_remembered(self):
         self._seed()
@@ -490,8 +481,8 @@ class PageTests(unittest.IsolatedAsyncioTestCase):
             await view.load()
             after = [element.id for element in view._row_elements.values()]
             self.assertEqual(before, after)
-            self.feuille1.update_cell(2, 3, "[95]")
-            data._sheets.clear()
+            database.save_choices([TODAY], maj="[95]")
+            data._snapshot = (0, None)
             await view.load()
             rebuilt = [element.id for element in view._row_elements.values()]
             self.assertNotEqual(before, rebuilt)

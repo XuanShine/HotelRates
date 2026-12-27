@@ -6,7 +6,7 @@ from datetime import datetime
 from sqlalchemy.exc import DBAPIError
 from sqlmodel import select
 
-from .. import history, wubook_api
+from .. import wubook_api
 from ..database import open_session
 from ..models import ADULTS, Hotel, Settings, TypeChambre
 from . import data
@@ -69,7 +69,7 @@ def _url(value):
 
 
 def _column(value):
-    """Titre d'une colonne du Sheet."""
+    """Nom court de l'hôtel."""
     value = _text(value)
     if not re.fullmatch(r"[A-Za-z0-9]{2,20}", value):
         raise ValueError("2 à 20 lettres sans accent ou chiffres, sans espace")
@@ -91,7 +91,8 @@ HOTEL = {
     "note_booking": _number(0, 10, decimals=1), "note_google": _number(0, 5, decimals=1),
 }
 SETTINGS = {
-    "jours_suivis": _number(1, 365, required=True), "minutes_releve": _minutes, "minutes_prix_manquant": _minutes,
+    "jours_suivis": _number(1, 700, required=True), "jours_vente": _number(30, 700, required=True),
+    "minutes_releve": _minutes, "minutes_prix_manquant": _minutes,
     "minutes_adultes": _minutes, "heure_ce_soir": _time, "minutes_calcul": _minutes, "prix_min": _price, "prix_max": _price,
 }
 
@@ -114,18 +115,16 @@ def save_hotel(hotel_id, form):
     values = _checked(form, HOTEL)
     with open_session() as session:
         hotel = _find(session, hotel_id)
+        if hotel.mon_hotel and values.get("chambres") is None:
+            raise Refused(chambres="À remplir")
         _refuse_duplicate(session, values["id_tripadvisor"], hotel_id)
         hotel.sqlmodel_update(values)
         _keep_a_competitor(session)
 
 
-def add_hotel(sheet_key, form):
+def add_hotel(form):
     values = _checked(form, HOTEL)
     column = values["short"]
-    sheet = data.read_sheet(sheet_key)
-    known = sheet.df[column].map(history.cell_text).notna().any() if column in sheet.df else False
-    if column.lower() in map(str.lower, data.OWN_COLUMNS) or known and column not in history.summary()["hotels"]:
-        raise Refused(short="Cette colonne du Sheet sert à autre chose")
     with open_session() as session:
         hotels = session.exec(select(Hotel)).all()
         if column.lower() in {name.lower() for hotel in hotels for name in (hotel.id, hotel.short)}:
@@ -135,7 +134,7 @@ def add_hotel(sheet_key, form):
 
 
 def remove_hotel(hotel_id):
-    """Ses prix passés restent dans l'historique, et sa colonne dans le Sheet."""
+    """Ses prix passés restent dans l'historique."""
     with open_session() as session:
         session.delete(_find(session, hotel_id))
         _keep_a_competitor(session)
@@ -171,12 +170,14 @@ def save_settings(form):
     values = _checked(form, SETTINGS)
     if values["prix_min"] >= values["prix_max"]:
         raise Refused(prix_max="Doit dépasser le prix minimum")
+    if values["jours_suivis"] > values["jours_vente"]:
+        raise Refused(jours_suivis="Ne peut pas dépasser les nuits à vendre")
     with open_session() as session:
         session.get(Settings, 1).sqlmodel_update(values)
 
 
 def rereading(hotels, nights, minutes):
-    """Délai moyen entre deux relevés du même prix, avec un prix pris au hasard toutes les `minutes`."""
+    """Délai entre deux relevés du même prix, le plus ancien étant repris toutes les `minutes`."""
     hours = hotels * nights * minutes / 60
     if hours < 48:
         return f"toutes les {plural(max(1, round(hours)), 'heure')}"

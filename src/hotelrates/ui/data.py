@@ -1,9 +1,7 @@
 """Ce que l'interface affiche et enregistre, sans rien qui dépende de NiceGUI.
 
-Les prix affichés viennent d'abord de `PrixHotel` (avec le Google Sheet en complément), les règles,
-événements, chambres et le calcul de l'aperçu viennent du Google Sheet, l'état de l'automate de journal.
-Dans le Sheet, l'interface n'écrit que les colonnes maj et Evenement, et la case update_go.
-Les hôtels et les réglages, dans la base, sont dans settings.
+Les prix, les règles, les notes et le calcul de l'aperçu viennent de la base.
+L'état de l'automate vient du journal. Les hôtels et les réglages sont dans settings.
 """
 import json
 import re
@@ -11,19 +9,17 @@ import threading
 import time
 from datetime import datetime, timedelta
 
-import gspread
 import pandas as pd
 from loguru import logger
+from sqlalchemy.exc import DBAPIError
 
-from .. import history, journal, price
-from ..adapters import sheets
-from ..database import competitors, followed, my_hotel, read_settings
-from ..limits import outliers, price_bounds
+from .. import history, journal, nights, price
+from ..database import competitors, followed, my_hotel, read_settings, save_choices
+from ..limits import describe_dates, outliers, price_bounds
 from ..models import MY_SOURCES, WUBOOK
 from .formats import FULL_MONTHS, NBSP, ago, cents, euros, number
 
-CACHE_SECONDS = 60  # une lecture du Sheet coûte 3 des 60 requêtes par minute permises par Google
-OWN_COLUMNS = ("Evenement", "maj", "Dispo", "Libre", "Aroma", "ecart_TO")
+CACHE_SECONDS = 60  # une relecture de la base au plus une fois par minute, quel que soit le nombre de pages
 PERIODS = {
     "12h": pd.Timedelta(hours=12),
     "1j": pd.Timedelta(days=1),
@@ -48,56 +44,44 @@ COMPARE_COLUMNS = [
 ]
 
 _lock = threading.Lock()
-_sheets = {}  # {clé du Sheet: (heure de lecture, Sheet)}
+_snapshot = (0, None)  # (heure de lecture, Snapshot)
 
 
-def read_sheet(sheet_key, fresh=False):
-    """Feuille1, relue au plus une fois par minute quel que soit le nombre de pages ouvertes.
+def read_snapshot(fresh=False):
+    """Instantané de la base, relu au plus une fois par minute quel que soit le nombre de pages ouvertes.
 
-    Si Google ne répond pas, la dernière lecture est rendue : son heure est dans `read_at`.
+    Si la base ne répond pas, la dernière lecture est rendue : son heure est dans `read_at`.
     """
+    global _snapshot
     with _lock:
-        read_at, sheet = _sheets.get(sheet_key, (0, None))
-        if sheet is None or fresh or time.monotonic() - read_at > CACHE_SECONDS:
+        read_at, snapshot = _snapshot
+        if snapshot is None or fresh or time.monotonic() - read_at > CACHE_SECONDS:
             try:
-                df = sheets.load_df(sheet_key)
+                snapshot = Snapshot()
             except Exception as e:
-                if sheet is None or fresh:
+                if snapshot is None or fresh:
                     raise
-                logger.warning(f"Sheet illisible, lecture de {sheet.read_at:%H:%M} gardée: {e}")
+                logger.warning(f"Base illisible, lecture de {snapshot.read_at:%H:%M} gardée: {e}")
             else:
-                try:
-                    latest = history.latest_prices(pd.Timestamp.now().normalize(), adults=2)
-                except Exception as e:
-                    logger.warning(f"Historique illisible, prix du Sheet affichés : {e}")
-                    latest = None
-                sheet = Sheet(df, latest)
-                _sheets[sheet_key] = (time.monotonic(), sheet)
-        return sheet
-
-
-def last_sheet(sheet_key):
-    """Dernière lecture, sans appeler Google. None avant la première."""
-    return _sheets.get(sheet_key, (0, None))[1]
+                _snapshot = (time.monotonic(), snapshot)
+        return snapshot
 
 
 def explain(error):
     """Message affichable pour un échec de lecture ou d'écriture."""
-    if isinstance(error, sheets.UNREACHABLE):
-        return "Google est injoignable"
-    if isinstance(error, gspread.exceptions.APIError) and error.code == 429:
-        return "Google limite le nombre de requêtes : réessayer dans une minute"
-    if isinstance(error, (PermissionError, gspread.exceptions.SpreadsheetNotFound)):
-        return "Le compte Google de l'automate n'a pas accès à ce Sheet"
-    if "credentials are not configured" in str(error):
-        return "Clé Google absente : définir GOOGLE_SHEET_PRIVATE_KEY dans le fichier .env"
+    if isinstance(error, DBAPIError):
+        if "readonly" in str(error.orig):
+            return "L'interface n'a pas le droit d'écrire dans le dossier data"
+        return f"La base de données a refusé : {error.orig}"
+    if isinstance(error, FileNotFoundError):
+        return "Base de données illisible"
     return str(error) if isinstance(error, NotSaved) else f"{type(error).__name__} : {error}"
 
 
-# --- Règles de prix (colonne maj) ---
+# --- Règles de prix ---
 
 def parse_rule(maj):
-    """(type, valeur) d'une cellule maj, selon price.prix_selon_maj."""
+    """(type, valeur) d'une règle, selon price.prix_selon_maj."""
     text = history.cell_text(maj)
     if text is None:
         return "follow", None
@@ -128,7 +112,7 @@ def rule_label(maj):
 
 
 def rule_cell(kind, value=None):
-    """Contenu de la cellule maj. ValueError, avec un message à afficher, si la saisie est fausse."""
+    """Contenu de la règle. ValueError, avec un message à afficher, si la saisie est fausse."""
     if kind == "follow" or (kind == "percent" and value == 0):
         return ""
     if kind == "frozen":
@@ -151,80 +135,69 @@ def rule_cell(kind, value=None):
 
 # --- Nuits ---
 
-class Sheet:
-    """Feuille1 lue à un instant, complétée par les derniers relevés de `PrixHotel`."""
+class Snapshot:
+    """Instantané lu dans la base à un instant."""
 
-    def __init__(self, df, latest=None):
+    def __init__(self):
         self.read_at = datetime.now()
         self.today = pd.Timestamp.now().normalize()
-        self.df = df
-        self.latest = latest
         self.lowest, self.highest = price_bounds()
-        self.market = price.prix_concurrents(df)  # ce que voit le calcul des prix
-        hotels = followed()
-        sheet_competitors = df[[column for column in df if column in hotels]].apply(pd.to_numeric, errors="coerce")
-        self.competitors = sheet_competitors
-        if latest is not None and not latest.empty:
-            public = latest[~latest["source"].isin(MY_SOURCES)].drop_duplicates(["nuit", "hotel"], keep="last")
-            if not public.empty:
-                # Un relevé sans offre (prix NaN) l'emporte aussi sur l'ancien prix du Sheet.
-                known = (
-                    public.pivot(index="nuit", columns="hotel", values="releve_le")
-                    .notna()
-                    .reindex(index=sheet_competitors.index, columns=sheet_competitors.columns, fill_value=False)
-                )
-                db_prices = (
-                    public.pivot(index="nuit", columns="hotel", values="prix")
-                    .reindex(index=sheet_competitors.index, columns=sheet_competitors.columns)
-                    .astype(float)
-                )
-                self.competitors = db_prices.where(known, sheet_competitors)
+        loaded = nights.load_nights()
+        last = loaded.index[-1]
+        public = history.public_prices(self.today, last, adults=2)
+        latest = history.latest_prices(self.today, last, adults=2)
+        hotels = list(followed())
+        self.competitors = pd.DataFrame(index=loaded.index, columns=hotels, dtype=float)
+        if not latest.empty:
+            shown = latest[~latest["source"].isin(MY_SOURCES)].drop_duplicates(["nuit", "hotel"], keep="last")
+            if not shown.empty:
+                pivoted = shown.pivot(index="nuit", columns="hotel", values="prix").astype(float)
+                self.competitors = pivoted.reindex(index=loaded.index, columns=hotels)
+        self.market = price.prix_concurrents(public, loaded.index)
         self.used = [hotel for hotel in self.competitors if hotel in self.market]
-        self.ignored = outliers(self.competitors[self.used])
-        self.nights = self._nights()
+        self.ignored = outliers(self.competitors[self.used]) if self.used else pd.DataFrame(index=loaded.index)
+        self.nights = self._nights(loaded, latest)
 
-    def _nights(self):
-        df = self.df[self.df.index >= self.today]
-        prices = self.competitors[self.used].mask(self.ignored).loc[df.index]
+    def _nights(self, loaded, latest):
+        prices = self.competitors[self.used].mask(self.ignored).reindex(loaded.index) if self.used else pd.DataFrame(index=loaded.index)
         mine = my_hotel().short
-        numbers = df.reindex(columns=[mine, "Libre", "Dispo"]).apply(pd.to_numeric, errors="coerce")
-        sheet_price = numbers[mine]
-        my_price = sheet_price.clip(self.lowest, self.highest)  # ce que reçoit WuBook à défaut de relevé wubook
-        if self.latest is not None and not self.latest.empty:
-            read_at = pd.to_datetime(self.latest["releve_le"])
-            # Un prix wubook relevé à 00:00:00 vient d'une copie du Sheet (save_copy), pas d'un envoi.
-            sent = self.latest[
-                (self.latest["hotel"] == mine)
-                & (self.latest["source"] == WUBOOK)
+        my_price = pd.Series(float("nan"), index=loaded.index)
+        if latest is not None and not latest.empty:
+            read_at = pd.to_datetime(latest["releve_le"])
+            # Un prix wubook relevé à 00:00:00 vient d'une ancienne copie, pas d'un envoi.
+            sent = latest[
+                (latest["hotel"] == mine)
+                & (latest["source"] == WUBOOK)
                 & (read_at != read_at.dt.normalize())
             ]
             if not sent.empty:
-                sent_prices = sent.set_index("nuit")["prix"].reindex(df.index).astype(float)
-                my_price = sent_prices.fillna(my_price)
-        texts = df.reindex(columns=["Evenement", "maj"])
-        nights = pd.DataFrame({
-            "sheet_price": sheet_price,
+                my_price = sent.drop_duplicates("nuit", keep="last").set_index("nuit")["prix"].reindex(loaded.index).astype(float)
+        nights_table = pd.DataFrame({
             "price": my_price,
-            "free": numbers["Libre"],
-            "rooms": numbers["Dispo"],
-            "median": prices.median(axis=1),
-            "low": prices.min(axis=1),
-            "high": prices.max(axis=1),
-            "event": [history.cell_text(value) or "" for value in texts["Evenement"]],
-            "rule": [history.cell_text(value) or "" for value in texts["maj"]],
-        }, index=df.index)
-        nights["occupancy"] = (1 - nights["free"] / nights["rooms"].where(nights["rooms"] > 0)) * 100
+            "free": loaded["libre"],
+            "rooms": loaded["dispo"],
+            "median": prices.median(axis=1) if len(prices.columns) else float("nan"),
+            "low": prices.min(axis=1) if len(prices.columns) else float("nan"),
+            "high": prices.max(axis=1) if len(prices.columns) else float("nan"),
+            "event": loaded["event"],
+            "note": loaded["note"],
+            "rule": loaded["maj"],
+        }, index=loaded.index)
+        nights_table["occupancy"] = (1 - nights_table["free"] / nights_table["rooms"].where(nights_table["rooms"] > 0)) * 100
         booking = [
             price.evaluer_performance_booking((night - self.today).days, occupancy)
-            for night, occupancy in nights["occupancy"].items()
+            for night, occupancy in nights_table["occupancy"].items()
         ]
-        nights["target"] = [target for _, target, *_ in booking]
-        nights["gap"] = [gap for *_, gap in booking]
-        nights["pace"] = [
+        nights_table["target"] = [target for _, target, *_ in booking]
+        nights_table["gap"] = [gap for *_, gap in booking]
+        nights_table["pace"] = [
             None if pd.isna(gap) else status for status, *_, gap in booking
         ]
-        nights["problems"] = [_problems(night, self.highest) for night in nights.itertuples()]
-        return nights
+        market_empty = self.market.isna().all(axis=1) if len(self.market.columns) else pd.Series(True, index=loaded.index)
+        nights_table["problems"] = [
+            _problems(night, market_empty.loc[night.Index]) for night in nights_table.itertuples()
+        ]
+        return nights_table
 
     def price_with_rule(self, night, maj, market=None):
         """Prix que WuBook recevra pour cette nuit avec cette règle. None : prix laissé tel quel."""
@@ -239,9 +212,7 @@ class Sheet:
         last = readings.drop_duplicates("hotel", keep="last").set_index("hotel")
         lines = []
         for hotel, value in self.competitors.loc[night].items():
-            # Le Sheet a pu être modifié à la main depuis le dernier relevé.
-            no_offer = hotel in last.index and pd.isna(last.loc[hotel, "prix"]) and pd.isna(value)
-            known = no_offer or (hotel in last.index and last.loc[hotel, "prix"] == value)
+            known = hotel in last.index
             lines.append({
                 "hotel": hotel,
                 "price": None if pd.isna(value) else value,
@@ -253,8 +224,8 @@ class Sheet:
         return sorted(lines, key=lambda line: (line["price"] is None, line["price"] or 0))
 
 
-def _problems(night, highest):
-    """Ce qui mérite un coup d'œil sur une nuit de Sheet.nights."""
+def _problems(night, no_market):
+    """Ce qui mérite un coup d'œil sur une nuit de Snapshot.nights."""
     kind, value = parse_rule(night.rule)
     found = []
     if kind == "unreadable":
@@ -263,15 +234,17 @@ def _problems(night, highest):
         found.append("Chambres libres inconnues : le prix ne bouge plus")
     if pd.isna(night.price):
         found.append("Aucun prix")
-    elif night.sheet_price > highest:
-        found.append(f"{euros(night.sheet_price)} dans le Sheet, ramenés à {euros(highest)} pour WuBook")
     elif kind in ("follow", "percent"):
-        # L'écart voulu par la règle ne compte pas.
-        ratio = night.price / (1 + (value or 0) / 100) / night.median
-        if ratio > 2:
-            found.append(f"Prix {number(night.price / night.median, 1)} fois plus haut que la médiane des concurrents")
-        elif ratio < 0.5:
-            found.append("Prix deux fois plus bas que la médiane des concurrents")
+        if no_market:
+            needed = min(3, len(competitors()))
+            found.append(f"Moins de {needed} concurrent{'s' if needed > 1 else ''} avec un prix : le prix ne bouge plus")
+        else:
+            # L'écart voulu par la règle ne compte pas.
+            ratio = night.price / (1 + (value or 0) / 100) / night.median
+            if ratio > 2:
+                found.append(f"Prix {number(night.price / night.median, 1)} fois plus haut que la médiane des concurrents")
+            elif ratio < 0.5:
+                found.append("Prix deux fois plus bas que la médiane des concurrents")
     return found
 
 
@@ -289,19 +262,29 @@ def key_figures(nights, days=30):
 
 
 class NotSaved(Exception):
-    """Le Sheet relu ne contient pas ce qui vient d'être écrit."""
+    """La base relue ne contient pas ce qui vient d'être écrit."""
 
 
-def save_nights(sheet_key, nights, **columns):
-    """Écrit des colonnes de Feuille1 pour ces nuits, puis relit le Sheet pour vérifier."""
-    sheets.export_values(sheet_key, pd.DataFrame(columns, index=nights))
-    sheet = read_sheet(sheet_key, fresh=True)
-    for name, value in columns.items():
-        found = sheet.df.reindex(index=nights, columns=[name])[name]
-        wrong = [night for night in nights if history.cell_text(found[night]) != history.cell_text(value)]
+def save_nights(nights_index, **columns):
+    """Enregistre les choix de ces nuits, puis relit la base pour vérifier."""
+    changes = {}
+    if "maj" in columns:
+        changes["maj"] = history.cell_text(columns["maj"]) or ""
+    if "note" in columns:
+        changes["note"] = history.cell_text(columns["note"]) or ""
+    save_choices(nights_index, **changes)
+    snapshot = read_snapshot(fresh=True)
+    if "maj" in changes:
+        found = snapshot.nights.reindex(nights_index)["rule"]
+        wrong = [night for night in nights_index if history.cell_text(found[night]) != history.cell_text(changes["maj"])]
         if wrong:
-            raise NotSaved(f"{name} non enregistré pour : {sheets.describe_dates(wrong)}")
-    return sheet
+            raise NotSaved(f"maj non enregistré pour : {describe_dates(wrong)}")
+    if "note" in changes:
+        found = snapshot.nights.reindex(nights_index)["note"]
+        wrong = [night for night in nights_index if history.cell_text(found[night]) != history.cell_text(changes["note"])]
+        if wrong:
+            raise NotSaved(f"note non enregistrée pour : {describe_dates(wrong)}")
+    return snapshot
 
 
 # --- État de l'automate ---
@@ -309,11 +292,11 @@ def save_nights(sheet_key, nights, **columns):
 SILENCE = timedelta(minutes=30)  # sans réponse au-delà, avec des tâches toutes les 10 minutes
 
 
-def current_status(sheet_key):
-    return automation_status(journal.read_entries(), last_sheet(sheet_key))
+def current_status():
+    return automation_status(journal.read_entries())
 
 
-def automation_status(entries, sheet=None, now=None):
+def automation_status(entries, now=None):
     """(niveau, titre, détail). Niveaux : ok, warning, error, unknown."""
     now = now or datetime.now()
     settings = read_settings()
@@ -322,10 +305,6 @@ def automation_status(entries, sheet=None, now=None):
     silence = max(SILENCE, timedelta(minutes=3 * often))
     late = max(2 * SILENCE, timedelta(minutes=3 * settings.minutes_calcul))
     if not entries:
-        # Sans journal, il reste un indice : les nuits passées sont retirées chaque jour à 0 h 05.
-        first = sheet.df.index.min() if sheet and len(sheet.df) else None
-        if first is not None and first < sheet.today - pd.Timedelta(days=1):
-            return "error", f"Automate arrêté depuis le {first:%d/%m/%Y}", "Les nuits passées sont encore dans le Sheet."
         return "unknown", "État de l'automate inconnu", "Aucun journal pour l'instant."
     last = entries[-1]["time"]
     if now - last > silence:
@@ -374,7 +353,7 @@ def _with_days(readings):
     """Ajoute `jour` (date du relevé) et `jour_j` (jours avant la nuit, 0 au plus)."""
     days = pd.to_datetime(readings["releve_le"]).dt.normalize()
     before_night = (days - pd.to_datetime(readings["nuit"])).dt.days
-    # Repris du Sheet après la nuit, un prix reste le dernier connu pour elle.
+    # Relevé après la nuit, un prix reste le dernier connu pour elle.
     return readings.assign(jour=days, jour_j=before_night.clip(upper=0))
 
 
@@ -466,17 +445,17 @@ def compare(readings, since=None):
     return result[COMPARE_COLUMNS]
 
 
-def calculated_prices(sheet, adults, readings):
-    """{nuit: prix ou None} pour les nuits de `sheet.nights`.
+def calculated_prices(snapshot, adults, readings):
+    """{nuit: prix ou None} pour les nuits de `snapshot.nights`.
 
     Pour 2 adultes : exactement ce que WuBook recevra. Pour 1, 3 ou 4 adultes : même formule sur les
-    derniers relevés publics des concurrents pour ce nombre d'adultes ; les nuits sans aucun concurrent
+    relevés publics des concurrents pour ce nombre d'adultes ; les nuits sans aucun concurrent
     relevé pour ce nombre d'adultes sont absentes. None signifie que la règle garde le prix en place.
     """
-    if sheet.nights.empty:
+    if snapshot.nights.empty:
         return {}
     if adults == 2:
-        return {night: sheet.price_with_rule(night, rule) for night, rule in sheet.nights["rule"].items()}
+        return {night: snapshot.price_with_rule(night, rule) for night, rule in snapshot.nights["rule"].items()}
     if readings is None or readings.empty:
         return {}
     comp_names = competitors()
@@ -487,17 +466,11 @@ def calculated_prices(sheet, adults, readings):
         sub = sub[sub["adulte"] == adults]
     if sub.empty:
         return {}
-    last = sub.drop_duplicates(["nuit", "hotel"], keep="last")
-    seen = set(last["nuit"])
-    table = (
-        last.pivot(index="nuit", columns="hotel", values="prix")
-        .reindex(index=sheet.nights.index, columns=comp_names)
-        .astype(float)
-    )
-    market = price.prix_concurrents(table)
+    seen = set(pd.to_datetime(sub["nuit"]))
+    market = price.prix_concurrents(sub, snapshot.nights.index)
     return {
-        night: sheet.price_with_rule(night, rule, market.loc[night])
-        for night, rule in sheet.nights["rule"].items()
+        night: snapshot.price_with_rule(night, rule, market.loc[night])
+        for night, rule in snapshot.nights["rule"].items()
         if night in seen
     }
 

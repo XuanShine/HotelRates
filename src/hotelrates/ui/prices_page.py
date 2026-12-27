@@ -10,7 +10,7 @@ from .history_page import evolution_chart
 
 SOURCES = {
     "direct": "site de l'hôtel", "xotelo": "Xotelo", "agoda": "Agoda", "trip": "Trip.com",
-    "sheet": "repris du Google Sheet",
+    "sheet": "repris de l'ancien Google Sheet",
 }
 # Remplissage par rapport à l'objectif, selon price.evaluer_performance_booking : texte, icône, couleur.
 PACES = {
@@ -57,14 +57,14 @@ CELLS = {
 
 
 def page():
-    with theme.frame("/prix") as (name, sheet_key):
-        PricesView(name, sheet_key)
+    with theme.frame("/prix"):
+        PricesView()
 
 
 class PricesView:
-    def __init__(self, name, sheet_key):
-        self.name, self.sheet_key = name, sheet_key
-        self.sheet = None
+    def __init__(self):
+        self.name = my_hotel().name
+        self.snapshot = None
         with ui.row().classes("w-full items-center gap-x-4 gap-y-2"):
             ui.label("Prix des prochaines nuits").classes("text-xl font-semibold")
             self.period = ui.toggle({30: "30 nuits", 90: "90 nuits", 0: "Tout"}, value=30, on_change=self.show)
@@ -72,7 +72,6 @@ class PricesView:
                 .classes("border border-slate-200")
             ui.space()
             self.read_at = ui.label().classes("muted")
-            ui.link("Ouvrir le Google Sheet", f"https://docs.google.com/spreadsheets/d/{sheet_key}/edit", new_tab=True)
         self.message = ui.column().classes("w-full")
         self.message.visible = False
         self.spinner = ui.spinner(size="lg").classes("mx-auto my-16")
@@ -100,33 +99,33 @@ class PricesView:
     @property
     def shown(self):
         """Nuits de la période choisie."""
-        return self.sheet.nights.iloc[:self.period.value or None]
+        return self.snapshot.nights.iloc[:self.period.value or None]
 
     async def load(self):
         self.message.clear()
         self.message.visible = False
         try:
-            self.sheet = await run.io_bound(data.read_sheet, self.sheet_key)
+            self.snapshot = await run.io_bound(data.read_snapshot)
         except Exception as error:
             self.message.visible = True
             with self.message:
-                theme.notice("error", "Google Sheet illisible", f"{data.explain(error)}. Nouvel essai dans une minute.")
+                theme.notice("error", "Base de données illisible", f"{data.explain(error)}. Nouvel essai dans une minute.")
         else:
             self.show()
         self.spinner.visible = False
 
     def show(self):
-        if self.sheet is None:
+        if self.snapshot is None:
             return
         nights = self.shown
-        self.read_at.text = f"Lu à {self.sheet.read_at:%H:%M}"
+        self.read_at.text = f"Lu à {self.snapshot.read_at:%H:%M}"
         self.content.visible = True
-        self._show_figures(data.key_figures(self.sheet.nights, len(nights)), len(nights))
+        self._show_figures(data.key_figures(self.snapshot.nights, len(nights)), len(nights))
         self.chart.options.clear()
         self.chart.options.update(charts.prices(nights))
         self.chart.update()
         if self.only_problems.value:
-            nights = self.sheet.nights[self.sheet.nights["problems"].map(bool)]
+            nights = self.snapshot.nights[self.snapshot.nights["problems"].map(bool)]
         self.count.text = plural(len(nights), "nuit") + (" à vérifier" if self.only_problems.value else "")
         self.table.pagination_controls = len(nights) > 31
         self.table.update_rows([_row(night) for night in nights.itertuples()])
@@ -184,31 +183,31 @@ class NightDialog:
             self.body = ui.column().classes("w-full gap-4 p-5")
 
     async def open(self, night, note=""):
-        sheet = self.view.sheet
-        if sheet is None or night not in sheet.nights.index:
+        snapshot = self.view.snapshot
+        if snapshot is None or night not in snapshot.nights.index:
             return
         readings = await run.io_bound(history.competitor_prices, night, night)
         mine = await run.io_bound(history.my_prices, night, night)
         self.body.clear()
-        row = sheet.nights.loc[night]
-        days = (night - sheet.today).days
+        row = snapshot.nights.loc[night]
+        days = (night - snapshot.today).days
         when = {0: "ce soir", 1: "demain"}.get(days, f"dans {days} jours")
         with self.body:
             theme.dialog_header(self.dialog, full_day(night).capitalize(), " · ".join(filter(None, [when, row["event"], note])))
             for problem in row["problems"]:
                 theme.notice("warning", problem)
             with ui.element("div").classes("w-full grid grid-cols-1 md:grid-cols-2 items-start gap-6"):
-                self._competitors(sheet, night, readings)
-                RuleEditor(self, sheet, night)
+                self._competitors(snapshot, night, readings)
+                RuleEditor(self, snapshot, night)
             with ui.column().classes("w-full gap-1"):
                 ui.label("Évolution des prix pour cette nuit").classes("font-semibold")
                 evolution_chart(data.by_day(readings, mine), my_hotel().short)
         self.dialog.open()
 
-    def _competitors(self, sheet, night, readings):
+    def _competitors(self, snapshot, night, readings):
         """Prix du moins cher au plus cher, le mien à sa place."""
-        lines = sheet.night_prices(night, readings)
-        price = sheet.nights.loc[night, "price"]
+        lines = snapshot.night_prices(night, readings)
+        price = snapshot.nights.loc[night, "price"]
         known = [line for line in lines if line["price"] is not None]
         if not pd.isna(price):
             position = sum(line["price"] < price for line in known)
@@ -250,10 +249,10 @@ def _reading(line):
 class RuleEditor:
     """Choix de la règle, avec le prix qu'elle donnera."""
 
-    def __init__(self, parent, sheet, night):
-        self.parent, self.sheet, self.night = parent, sheet, night
-        row = sheet.nights.loc[night]
-        self.event_before = row["event"]
+    def __init__(self, parent, snapshot, night):
+        self.parent, self.snapshot, self.night = parent, snapshot, night
+        row = snapshot.nights.loc[night]
+        self.note_before = row["note"]
         kind, value = data.parse_rule(row["rule"])
         with ui.column().classes("gap-3"):
             ui.label("Ma règle").classes("font-semibold")
@@ -270,12 +269,12 @@ class RuleEditor:
             self.scale = ui.input("Du plus bas au plus haut, par exemple 250, 500", value=scale, on_change=self.preview)
             self.scale.mark("rule-scale").props("outlined dense suffix=€").classes("w-full") \
                 .bind_visibility_from(self.kind, "value", value="scale")
-            following = {f"{day:%Y-%m-%d}": short_day(day, year=False) for day in sheet.nights.index if night <= day}
+            following = {f"{day:%Y-%m-%d}": short_day(day, year=False) for day in snapshot.nights.index if night <= day}
             with ui.row().classes("w-full gap-3 no-wrap"):
                 self.until = ui.select(following, label="Jusqu'à la nuit du", value=f"{night:%Y-%m-%d}", with_input=True,
                                        on_change=self.preview)
                 self.until.props("outlined dense").classes("flex-1 min-w-0")
-                self.event = ui.input("Événement", value=row["event"]).props("outlined dense").classes("flex-1 min-w-0")
+                self.note = ui.input("Note", value=row["note"]).props("outlined dense").classes("flex-1 min-w-0")
             with ui.column().classes("w-full rounded-md bg-slate-50 border border-slate-200 px-3 py-2 gap-0"):
                 self.result = ui.label().classes("font-semibold").mark("preview")
                 self.detail = ui.label().classes("muted text-xs")
@@ -291,7 +290,7 @@ class RuleEditor:
 
     def nights(self):
         until = pd.Timestamp(self.until.value or self.night)
-        index = self.sheet.nights.index
+        index = self.snapshot.nights.index
         return [night for night in index if self.night <= night <= until]
 
     def preview(self):
@@ -303,8 +302,8 @@ class RuleEditor:
             return
         self.save_button.enable()
         nights = self.nights()
-        prices = [self.sheet.price_with_rule(night, maj) for night in nights]
-        current = self.sheet.nights.loc[nights, "price"]
+        prices = [self.snapshot.price_with_rule(night, maj) for night in nights]
+        current = self.snapshot.nights.loc[nights, "price"]
         found = [price for price in prices if price is not None]
         if not found:
             self.result.text = f"Prix gardé : {_span(current.dropna())}"
@@ -314,18 +313,18 @@ class RuleEditor:
 
     async def save(self):
         nights, columns = self.nights(), {"maj": self.cell()}
-        event = self.event.value.strip()
-        if event != self.event_before:
-            columns["Evenement"] = event
+        note = self.note.value.strip()
+        if note != self.note_before:
+            columns["note"] = note
         self.save_button.props("loading")
         try:
-            self.parent.view.sheet = await run.io_bound(data.save_nights, self.parent.view.sheet_key, nights, **columns)
+            self.parent.view.snapshot = await run.io_bound(data.save_nights, nights, **columns)
         except Exception as error:
             ui.notify(f"Règle non enregistrée. {data.explain(error)}.", type="negative", multi_line=True)
             return
         finally:
             self.save_button.props(remove="loading")
-        stopped = (await run.io_bound(data.current_status, self.parent.view.sheet_key))[0] == "error"
+        stopped = (await run.io_bound(data.current_status))[0] == "error"
         ui.notify(
             f"Règle enregistrée pour {plural(len(nights), 'nuit')}. "
             + ("Le prix changera quand l'automate refonctionnera." if stopped

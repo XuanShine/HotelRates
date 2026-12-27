@@ -1,4 +1,4 @@
-"""In-memory stand-ins for the Google Sheet and the WuBook account."""
+"""In-memory stand-ins for the WuBook account, and helpers to fill the database."""
 import atexit
 import os
 import shutil
@@ -6,15 +6,12 @@ import tempfile
 import threading
 from contextlib import contextmanager
 from datetime import datetime, timedelta
-from types import SimpleNamespace
 from unittest.mock import patch
 from xmlrpc.server import SimpleXMLRPCServer
 
-from gspread.utils import a1_to_rowcol, fill_gaps
 from loguru import logger
 
-from hotelrates import database, wubook_api
-from hotelrates.adapters import sheets
+from hotelrates import database, history, wubook_api
 from hotelrates.models import Hotel, Settings
 
 # The history, the journal and the sessions of the tests never go to the project folder.
@@ -23,7 +20,7 @@ os.environ["NICEGUI_STORAGE_PATH"] = os.path.join(os.environ["DATA_DIR"], "sessi
 atexit.register(shutil.rmtree, os.environ["DATA_DIR"], ignore_errors=True)
 
 
-# Columns of the Sheet that count in the price, in a new database.
+# Competitors that count in the price, in a new database.
 COMPETITORS = [hotel.short for hotel in database.first_hotels() if hotel.concurrent]
 
 
@@ -34,9 +31,9 @@ def change_settings(**changes):
 
 
 def use_hotels(**trip_keys):
-    """Make a new database hold my hotel and these competitors, given as column=TripAdvisor id."""
-    return patch.object(database, "first_hotels", lambda: [
-        Hotel(id="panorama", name="Hotel Panorama", short="Aroma", id_tripadvisor="g187224-d219923", mon_hotel=True),
+    """Make a new database hold my hotel and these competitors, given as short=TripAdvisor id."""
+    return patch_first_hotels([
+        Hotel(id="panorama", name="Hotel Panorama", short="Aroma", id_tripadvisor="g187224-d219923", mon_hotel=True, chambres=32),
         *[
             Hotel(id=short.lower(), name=short, short=short, id_tripadvisor=trip_key, concurrent=True)
             for short, trip_key in trip_keys.items()
@@ -44,75 +41,67 @@ def use_hotels(**trip_keys):
     ])
 
 
+def patch_first_hotels(hotels):
+    return patch.object(database, "first_hotels", lambda: hotels)
+
+
 def night(offset):
-    """The night `offset` days from today, as the Sheet displays it."""
+    """The night `offset` days from today, as displayed."""
     return (datetime.now() + timedelta(days=offset)).strftime("%d/%m/%Y")
 
 
-def _without_trailing(items, is_blank):
-    items = list(items)
-    while items and is_blank(items[-1]):
-        items.pop()
-    return items
+def iso(offset):
+    return (datetime.now() + timedelta(days=offset)).strftime("%Y-%m-%d")
 
 
-class FakeWorksheet:
-    """The gspread.Worksheet methods the project uses, on a list of rows."""
-
-    def __init__(self, title, grid):
-        self.title = title
-        self.grid = [list(row) for row in grid]
-        self.written = []  # (row, col) of every cell sent, 1-based
-        self.spreadsheet = SimpleNamespace(
-            values_get=lambda *args, **kwargs: {"values": self.get()}
-        )
-
-    row_count = property(lambda self: len(self.grid))
-    col_count = property(lambda self: max(map(len, self.grid)))
-
-    def get(self, **options):
-        # Like the API, leave out trailing blank cells and trailing blank rows.
-        rows = [_without_trailing(row, lambda value: value == "") for row in self.grid]
-        return _without_trailing(rows, lambda row: not row)
-
-    def get_all_values(self):
-        return fill_gaps([[str(value) for value in row] for row in self.get()])
-
-    def row_values(self, row):
-        return _without_trailing(self.grid[row - 1], lambda value: value == "")
-
-    def add_cols(self, count):
-        pass
-
-    def resize(self, rows=None, cols=None):
-        pass
-
-    def update_cell(self, row, col, value):
-        line = self.grid[row - 1]
-        line += [""] * (col - len(line))
-        line[col - 1] = value
-        self.written.append((row, col))
-
-    def update_cells(self, cells, **options):
-        for cell in cells:
-            self.update_cell(cell.row, cell.col, cell.value)
-
-    def update(self, values, range_name, **options):
-        first_row, first_col = a1_to_rowcol(range_name)
-        for row, line in enumerate(values, first_row):
-            for col, value in enumerate(line, first_col):
-                self.update_cell(row, col, value)
-
-    def column(self, name):
-        """{date: value} of one column."""
-        col = self.grid[0].index(name)
-        return {row[0]: row[col] if col < len(row) else "" for row in self.grid[1:] if row}
+def fill_readings(nights, hotels=None, price=80, source="xotelo"):
+    """Public 2-adult readings for these nights and hotels."""
+    hotels = hotels or COMPETITORS
+    read_at = history._now()
+    rows = []
+    for night_ in nights:
+        for rank, hotel in enumerate(hotels):
+            value = price[rank] if isinstance(price, (list, tuple)) else price
+            rows.append(history._price_row(read_at, night_, hotel, value, source))
+    history._save(prices=rows)
 
 
-def use_worksheets(*worksheets):
-    """Make the project read and write these worksheets."""
-    by_title = {worksheet.title: worksheet for worksheet in worksheets}
-    return patch.object(sheets, "open_worksheet", lambda sheet_key, title: by_title[title])
+def fill_choices(nights, **changes):
+    database.save_choices(nights, **changes)
+
+
+def seed_nights(count=4, competitors=None, free=20, price=80, rules=None, notes=None):
+    """Fill coming nights so the interface can show prices, occupancy and rules."""
+    import pandas as pd
+    database.fill_database()
+    nights = pd.date_range(pd.Timestamp.now().normalize(), periods=count)
+    fill_readings(nights, competitors or COMPETITORS, [60, 70, 80, 90, 100, 110, 120])
+    rules = rules or {}
+    notes = notes or {}
+    for night_ in nights:
+        key = night_.strftime("%Y-%m-%d")
+        if key in rules or night_ in rules or key in notes or night_ in notes:
+            database.save_choices(
+                [night_],
+                maj=rules.get(night_, rules.get(key, "")),
+                note=notes.get(night_, notes.get(key, "")),
+            )
+    history.save_my_nights(pd.DataFrame({
+        "prix": price, "libre": free, "dispo": 32, "maj": "", "event": "",
+    }, index=nights))
+    return nights
+
+
+def fill_night_state(nights, **columns):
+    """Last known state of my nights, as the scheduler records it."""
+    history.save_my_nights(_nights_frame(nights, **columns))
+
+
+def _nights_frame(nights, **columns):
+    import pandas as pd
+    index = pd.DatetimeIndex(pd.to_datetime(list(nights)))
+    data = {"libre": 32, "dispo": 32, "maj": "", "event": "", "prix": float("nan")} | columns
+    return pd.DataFrame(data, index=index)
 
 
 class FakeWubook:

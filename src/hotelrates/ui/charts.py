@@ -23,7 +23,7 @@ WEEKDAYS_LEGEND = (("bar", MINE, "Mon prix"), ("bar", OTHERS, "Concurrents, méd
 
 
 def prices(nights):
-    """Mon prix, nuit par nuit, dans la fourchette des concurrents. `nights` vient de data.Sheet."""
+    """Mon prix, nuit par nuit, dans la fourchette des concurrents. `nights` vient de data.Snapshot."""
     days = list(nights.index)
     tips = [
         _tip(short_day(day), night.event, [
@@ -207,7 +207,7 @@ def _ticks(days):
 
 
 def _tip(title, subtitle, lines):
-    """Infobulle. Les noms viennent du Sheet : ils sont échappés."""
+    """Infobulle. Les noms saisis sont échappés."""
     rows = "".join(
         f'<div style="display:flex;gap:8px;align-items:center">'
         f'<span style="width:12px;border-top:2px solid {color or "transparent"}"></span>'

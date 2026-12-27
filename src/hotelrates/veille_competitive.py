@@ -6,25 +6,21 @@
 # TODO : scraper avec booking, expedia, sur le site de l’hôtel, trivago, tripadvisor
 
 import pandas as pd
-import numpy as np
 from concurrent.futures import ThreadPoolExecutor
-from random import choice
 from . import history
-from .adapters import sheets as ss
-from .database import find_hotel, followed, read_hotels
+from .database import find_hotel, followed, read_hotels, read_settings
 from .limits import MAX_COMPETITOR_PRICE, outliers
 from .models import ADULTS
+from .nights import calendar
 from .scraper import xotelo
 import importlib
 from datetime import date, datetime
 pd.set_option('future.no_silent_downcasting', True)
-import os
 
 from loguru import logger
 
-
-# Get the folder where this script is located
-base_dir = os.path.dirname(os.path.abspath(__file__))
+# Dernier essai de chaque couple (nuit, hôtel) : un échec n'est pas enregistré et reviendrait toujours en tête.
+_attempts = {}
 
 
 def _direct_price(module_name, night):
@@ -142,78 +138,117 @@ def fetch_price(hotel, tr_key, night):
     return no_offer
 
 
-def load_df_and_concurrents(key:str) -> tuple[object, dict]:
-    """Load the google sheet, worksheet Feuille1, and the followed hotels of the database.
-    A followed hotel without a column gets one, in the dataframe and in the Sheet.
-
-    Args:
-        key (str): key of the google sheet
-
-    Returns:
-        tuple[object, dict]: - Dataframe of the Feuille1
-                             - dict {<column>: <TripAdvisor id>} of the followed hotels
-    """
-    df = ss.load_df(key)
-    trip_key = followed()
-
-    for hotel in trip_key.keys():
-        if hotel not in df.columns:
-            df[hotel] = np.nan
-            WORKSHEET = ss.open_worksheet(key, "Feuille1")
-            next_col = len(WORKSHEET.row_values(1)) + 1
-            WORKSHEET.add_cols(1)
-            WORKSHEET.update_cell(1, next_col, hotel)
-            
-    return df, trip_key
+def _pair_key(night, hotel):
+    return (pd.Timestamp(night).strftime("%Y-%m-%d"), hotel)
 
 
-# Les trois fonctions suivantes ne renvoient que les prix relevés, à écrire avec
-# sheets.export_values. Un échec donne NaN, qui laisse l'ancien prix dans le Sheet.
+def _remember_attempt(night, hotel):
+    _attempts[_pair_key(night, hotel)] = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
 
-def find_price(trip_key, dt_date=None, hotels=None):
-    """Prix d'une nuit (aujourd'hui par défaut) chez les concurrents (tous par défaut).
+
+def _last_seen(night, hotel, last_readings):
+    """Le plus récent entre le dernier relevé et le dernier essai."""
+    key = _pair_key(night, hotel)
+    return max(last_readings.get(key, ""), _attempts.get(key, ""))
+
+
+def _last_public_readings(nights, found=None):
+    """{(nuit ISO, hôtel): dernier releve_le} pour 2 adultes, avec ou sans offre."""
+    if len(nights) == 0:
+        return {}
+    if found is None:
+        found = history.public_prices(nights[0], nights[-1], adults=2)
+    if found.empty:
+        return {}
+    last = found.drop_duplicates(["nuit", "hotel"], keep="last")
+    return {
+        (pd.Timestamp(row.nuit).strftime("%Y-%m-%d"), row.hotel): pd.Timestamp(row.releve_le).strftime("%Y-%m-%d %H:%M:%S")
+        for row in last.itertuples()
+    }
+
+
+def _pick_pair(pairs, last_readings):
+    """Couple le plus anciennement vu ; à égalité, la nuit la plus proche."""
+    return min(pairs, key=lambda pair: (_last_seen(pair[0], pair[1], last_readings), pair[0], pair[1]))
+
+
+def find_price(night=None, hotels=None):
+    """Relève et enregistre les prix d'une nuit (aujourd'hui par défaut) chez les hôtels suivis.
 
     Chaque relevé (y compris une absence d'offre) va aussitôt dans l'historique.
+    Un échec n'est pas enregistré. Renvoie le nombre de relevés enregistrés.
     """
-    night = pd.Timestamp(dt_date or date.today())
-    prices = {}
+    night = pd.Timestamp(night or date.today())
+    trip_key = followed()
+    saved = 0
     for hotel in hotels or trip_key:
         logger.debug(f"update {night} {hotel}")
         price, source = fetch_price(hotel, trip_key[hotel], night)
+        _remember_attempt(night, hotel)
         if source is not None:
             history.save_competitor_price(night, hotel, price, source)
-        prices[hotel] = price or np.nan
-    return pd.DataFrame(prices, index=[night], dtype=float)
+            saved += 1
+    return saved
 
 
-def fill_one_missing_price(df, trip_key, random=False):
-    """Prix d'une case vide ou aberrante."""
-    today = pd.Timestamp.now().normalize()
-    prices = df.loc[df.index >= today, list(trip_key)]
-    missing = (prices.isna() | outliers(prices)).stack()
-    missing = missing[missing].index.tolist()
+def update_oldest_price(days):
+    """Relève le couple (nuit, hôtel) dont le dernier relevé public 2 adultes est le plus ancien."""
+    settings = read_settings()
+    nights = calendar(min(int(days), settings.jours_vente))
+    hotels = list(followed())
+    if nights.empty or not hotels:
+        logger.info("Aucun couple à relever")
+        return 0
+    pairs = [(night, hotel) for night in nights for hotel in hotels]
+    night, hotel = _pick_pair(pairs, _last_public_readings(nights))
+    return find_price(night, [hotel])
+
+
+def _usable_price(night, hotel, last_rows, aberrants):
+    """Faux si jamais relevé, dernier relevé sans offre, ou prix aberrant."""
+    row = last_rows.get((night, hotel))
+    if row is None or pd.isna(row.prix):
+        return False
+    if night in aberrants.index and hotel in aberrants.columns and bool(aberrants.loc[night, hotel]):
+        return False
+    return True
+
+
+def fill_missing_price():
+    """Relève un couple sans prix utilisable parmi les nuits à vendre et les hôtels suivis."""
+    nights = calendar(read_settings().jours_vente)
+    hotels = list(followed())
+    if nights.empty or not hotels:
+        logger.info("Aucun prix manquant à relever")
+        return 0
+    found = history.public_prices(nights[0], nights[-1], adults=2)
+    last_rows = {}
+    if not found.empty:
+        last = found.drop_duplicates(["nuit", "hotel"], keep="last")
+        last_rows = {(pd.Timestamp(row.nuit).normalize(), row.hotel): row for row in last.itertuples()}
+        prices = (
+            last.pivot(index="nuit", columns="hotel", values="prix")
+            .reindex(index=nights, columns=hotels)
+            .astype(float)
+        )
+    else:
+        prices = pd.DataFrame(index=nights, columns=hotels, dtype=float)
+    aberrants = outliers(prices)
+    missing = [
+        (night, hotel)
+        for night in nights
+        for hotel in hotels
+        if not _usable_price(night, hotel, last_rows, aberrants)
+    ]
     if not missing:
-        return pd.DataFrame()
-    night, hotel = choice(missing if random else missing[:10])
-    return find_price(trip_key, night, [hotel])
-
-
-def update_random_price(df, trip_key, days):
-    """Refresh one random competitor price in the next `days` nights (today included)."""
-    days = int(days)
-    if days < 1:
-        logger.warning(f"days must be >= 1, got {days}")
-        return pd.DataFrame()
-    today = pd.Timestamp.now().normalize()
-    nights = df.index[(df.index >= today) & (df.index < today + pd.Timedelta(days=days))]
-    if nights.empty or not trip_key:
-        logger.info(f"no dates in the next {days} days")
-        return pd.DataFrame()
-    return find_price(trip_key, choice(nights), [choice(list(trip_key))])
+        logger.info("Aucun prix manquant à relever")
+        return 0
+    night, hotel = _pick_pair(missing, _last_public_readings(nights, found))
+    return find_price(night, [hotel])
 
 
 def _adult_prices(hotel, night):
-    """Relevés Xotelo d'un hôtel pour une nuit : [(colonne du Sheet, adultes, prix ou None)]."""
+    """Relevés Xotelo d'un hôtel pour une nuit : [(nom court, adultes, prix ou None)]."""
     counts = ADULTS if hotel.mon_hotel else tuple(count for count in ADULTS if count != 2)
     readings = []
     for adults in counts:
@@ -242,10 +277,3 @@ def update_prices_by_adults(days):
         raise RuntimeError("Xotelo n'a répondu pour aucun hôtel")
     history.save_prices_by_adults(night, readings)
     return night, len(readings)
-
-
-if __name__ == "__main__":
-    sheet_key = "10vet57RQGSTB2SLOLhwJPehER9nU6gixURsYHv6NULU"
-    df, trip_key = load_df_and_concurrents(sheet_key)
-    ss.export_values(sheet_key, find_price(trip_key))
-    ss.export_values(sheet_key, fill_one_missing_price(df, trip_key))

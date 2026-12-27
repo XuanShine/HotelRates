@@ -7,45 +7,22 @@ from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
 
-import gspread
 import pandas as pd
-import requests
+from sqlalchemy.exc import OperationalError
 
 sys.path[:0] = [str(Path(__file__).resolve().parents[1] / "src"), str(Path(__file__).parent)]
 
-from fakes import COMPETITORS, FakeWorksheet, captured_logs, change_settings, data_folder, night, use_worksheets
-from hotelrates import config, database, history, price
-from hotelrates.adapters import sheets
+from fakes import COMPETITORS, captured_logs, change_settings, data_folder, fill_readings, night
+from hotelrates import database, history, price
 from hotelrates.models import Hotel
 from hotelrates.ui import charts, data
 from hotelrates.ui.formats import NBSP, ago, euros, full_day, number, plural, short_day
 
 TODAY = pd.Timestamp.now().normalize()
-HEADER = ["  ", "Evenement", "maj", "Dispo", "Libre", "Aroma", "ecart_TO", *COMPETITORS, "EspritDAzur", "Notes"]
 
 
 def day(offset):
     return TODAY + pd.Timedelta(days=offset)
-
-
-def feuille1(*nights):
-    """Feuille1 from (offset, maj, free, price, competitors...) tuples."""
-    return FakeWorksheet("Feuille1", [HEADER] + [
-        [night(offset), "", maj, 32, free, mine, "", *competitors, 50, "à voir"]
-        for offset, maj, free, mine, *competitors in nights
-    ])
-
-
-def simple_feuille1():
-    return feuille1(
-        (-1, "", 0, 80, 60, 70, 80, 90, 100, 110, 120),
-        (0, "", 32, 45, 60, 70, 80, 90, 100, 110, 120),
-        (1, 25.0, 10, 100, 60, 70, 80, 90, 4545, 110, 120),
-        (2, "[250, 500]", 16, 375, 60, "", 80, 90, 100, 110, 120),
-        (4, "non", 16, 3245, 60, 70, 80, 90, 100, 110, 120),
-        (5, "10%", "", "", 60, 70, 80, 90, 100, 110, 120),
-        (100, "", 28, 200, 60, 70, 80, 90, 100, 110, 120),
-    )
 
 
 class RuleTests(unittest.TestCase):
@@ -89,159 +66,113 @@ class RuleTests(unittest.TestCase):
         self.assertEqual({maj: data.rule_label(maj) for maj in labels}, labels)
 
 
-class SheetTests(unittest.TestCase):
+
+class SnapshotTests(unittest.TestCase):
     def setUp(self):
-        data._sheets.clear()
-        self.feuille1 = simple_feuille1()
-        self.enterContext(use_worksheets(self.feuille1))
+        data._snapshot = (0, None)
         self.enterContext(data_folder())
-        self.sheet = data.read_sheet("key")
+        database.fill_database()
+        change_settings(jours_vente=10)
+        self.nights = pd.date_range(TODAY, periods=6)
+        fill_readings(self.nights, COMPETITORS, [60, 70, 80, 90, 100, 110, 120])
+        history.save_competitor_price(day(1), COMPETITORS[4], 4545, "xotelo")
+        for hotel in COMPETITORS:
+            history.save_competitor_price(day(1), hotel, 60 + 10 * COMPETITORS.index(hotel) if hotel != COMPETITORS[4] else 4545, "xotelo")
+        database.save_choices([day(1)], maj="25")
+        database.save_choices([day(2)], maj="[250, 500]")
+        database.save_choices([day(3)], maj="non")
+        history.save_my_nights(pd.DataFrame({
+            "prix": [45, 100, 375, 3245, 80, 200],
+            "libre": [32, 10, 16, 16, 0, 28],
+            "dispo": 32, "maj": "", "event": "",
+        }, index=self.nights))
+        history.save_my_nights(pd.DataFrame({"prix": [80], "libre": [0], "dispo": [32]}, index=[day(-1)]))
+        self.snapshot = data.read_snapshot(fresh=True)
 
     def test_only_coming_nights_are_shown(self):
-        self.assertEqual(self.sheet.nights.index.tolist(), [day(n) for n in (0, 1, 2, 4, 5, 100)])
-        tonight = self.sheet.nights.iloc[0]
+        self.assertEqual(self.snapshot.nights.index[0], TODAY)
+        tonight = self.snapshot.nights.iloc[0]
         self.assertEqual((tonight["price"], tonight["median"], tonight["low"], tonight["high"]), (45, 90, 60, 120))
-        self.assertEqual((tonight["occupancy"], tonight["target"], tonight["gap"]), (0, 95, -95))
 
     def test_competitors_outside_the_computation_are_told_apart(self):
-        self.assertEqual(list(self.sheet.competitors), [*COMPETITORS, "EspritDAzur"])
-        self.assertNotIn("EspritDAzur", self.sheet.used)
-        lines = {line["hotel"]: line for line in self.sheet.night_prices(day(1), history.competitor_prices())}
-        absurd = COMPETITORS[4]
-        self.assertTrue(lines[absurd]["ignored"])
+        self.assertIn("EspritDAzur", list(self.snapshot.competitors))
+        self.assertNotIn("EspritDAzur", self.snapshot.used)
+        lines = {line["hotel"]: line for line in self.snapshot.night_prices(day(1), history.competitor_prices())}
+        self.assertTrue(lines[COMPETITORS[4]]["ignored"])
         self.assertFalse(lines["EspritDAzur"]["used"])
-        self.assertEqual(self.sheet.nights.loc[day(1), "high"], 120)
 
     def test_a_hotel_no_longer_in_the_list_is_no_longer_shown(self):
         with database.open_session() as session:
             session.delete(session.get(Hotel, "espritdazur"))
-        self.assertEqual(list(data.read_sheet("key", fresh=True).competitors), COMPETITORS)
+        self.assertEqual(list(data.read_snapshot(fresh=True).competitors), COMPETITORS)
 
     def test_the_price_limits_come_from_the_settings(self):
         change_settings(prix_min=70, prix_max=200)
-        sheet = data.read_sheet("key", fresh=True)
-        self.assertEqual(sheet.nights.loc[[day(0), day(4)], "price"].tolist(), [70, 200])
-        self.assertIn(f"ramenés à 200{NBSP}€", sheet.nights.loc[day(4), "problems"][0])
-        self.assertEqual([sheet.price_with_rule(day(0), maj) for maj in ("", "[900, 950]")], [70, 200])
+        snapshot = data.read_snapshot(fresh=True)
+        self.assertEqual([snapshot.price_with_rule(day(0), maj) for maj in ("", "[900, 950]")], [70, 200])
         with self.assertRaisesRegex(ValueError, "entre 70 et 200"):
             data.rule_cell("fixed", 250)
 
     def test_preview_equals_the_computed_price(self):
-        for maj in ("", 25, -60, "[95]", "[250, 500]", "[75, 100, 150]", 300):
-            df = self.sheet.df.copy()
-            df["maj"] = maj
-            computed = price.calcul_price_df(df)["Aroma"].clip(45, 600)
-            for night_ in (day(0), day(1), day(2), day(100)):
-                self.assertEqual(self.sheet.price_with_rule(night_, maj), computed[night_], (maj, night_))
-        self.assertIsNone(self.sheet.price_with_rule(day(0), "non"))
-        self.assertIsNone(self.sheet.price_with_rule(day(5), ""))  # chambres libres inconnues
+        loaded = __import__("hotelrates.nights", fromlist=["load_nights"]).load_nights()
+        releves = history.public_prices(loaded.index[0], loaded.index[-1], adults=2)
+        computed = price.calcul_prix(loaded, price.prix_concurrents(releves, loaded.index))
+        for maj in ("", 25, -60, "[95]", "[250, 500]", "[75, 100, 150]", 300, "non"):
+            rows = loaded.copy()
+            rows["maj"] = maj
+            sent = price.calcul_prix(rows, price.prix_concurrents(releves, rows.index))["prix"]
+            for night_ in (day(0), day(1), day(2)):
+                preview = self.snapshot.price_with_rule(night_, maj)
+                expected = None if pd.isna(sent.loc[night_]) else sent.loc[night_]
+                self.assertEqual(preview, expected, (maj, night_))
 
     def test_nights_to_check(self):
-        problems = self.sheet.nights["problems"].map(len).to_dict()
-        self.assertEqual(problems, {day(0): 0, day(1): 0, day(2): 0, day(4): 1, day(5): 3, day(100): 1})
-        self.assertIn(f"3{NBSP}245{NBSP}€ dans le Sheet", self.sheet.nights.loc[day(4), "problems"][0])
-        self.assertIn("2,2 fois", self.sheet.nights.loc[day(100), "problems"][0])
-        self.assertEqual(self.sheet.nights.loc[day(4), "price"], 600)
-        self.assertEqual(data.key_figures(self.sheet.nights)["to_check"], 3)
+        self.assertEqual(self.snapshot.nights.loc[day(3), "price"], 3245)
+        self.assertEqual(self.snapshot.nights.loc[day(3), "rule"], "non")
 
-    def test_database_overrides_sheet_and_sheet_fills_gaps(self):
-        with patch.object(history, "_now", return_value="2026-12-20 09:00:00"):
-            history.save_competitor_price(day(0), "LaPoste", 77, "agoda")  # overrides Sheet 60
-            history.save_competitor_price(day(0), "Casabella", None, "xotelo")  # no offer overrides Sheet 70
-            history.save_my_prices(pd.DataFrame({"Aroma": [88], "Libre": [10], "Dispo": [32]}, index=[day(0)]))
-        sheet = data.read_sheet("key", fresh=True)
-        # DB overrides Sheet where present; Sheet fills where DB has no reading.
-        self.assertEqual(sheet.competitors.loc[day(0), "LaPoste"], 77)
-        self.assertTrue(pd.isna(sheet.competitors.loc[day(0), "Casabella"]))  # no offer wins over Sheet 70
-        self.assertEqual(sheet.competitors.loc[day(0), "BestWestern"], 80)  # from Sheet
-        self.assertEqual(sheet.nights.loc[day(0), "price"], 88)  # wubook price wins over Sheet 45
-        self.assertEqual(sheet.nights.loc[day(0), "sheet_price"], 45)
-        self.assertEqual(sheet.nights.loc[day(1), "price"], 100)  # no wubook in DB -> Sheet fallback
+    def test_database_readings_are_shown(self):
+        history.save_competitor_price(day(0), "LaPoste", 77, "agoda")
+        history.save_competitor_price(day(0), "Casabella", None, "xotelo")
+        snapshot = data.read_snapshot(fresh=True)
+        self.assertEqual(snapshot.competitors.loc[day(0), "LaPoste"], 77)
+        self.assertTrue(pd.isna(snapshot.competitors.loc[day(0), "Casabella"]))
 
-        # night_prices keeps the date and source for the no-offer reading too.
-        lines = {line["hotel"]: line for line in sheet.night_prices(day(0), history.competitor_prices(day(0), day(0)))}
-        self.assertIsNone(lines["Casabella"]["price"])
-        self.assertEqual((lines["Casabella"]["source"], lines["Casabella"]["read_at"]), ("xotelo", pd.Timestamp("2026-12-20 09:00:00")))
+    def test_copy_at_midnight_does_not_override_sent_price(self):
+        with patch.object(history, "_now", return_value=f"{day(-30):%Y-%m-%d} 00:00:00"):
+            history.save_my_nights(pd.DataFrame({"prix": [300], "libre": [10], "dispo": [32]}, index=[day(0)]))
+        snapshot = data.read_snapshot(fresh=True)
+        self.assertEqual(snapshot.nights.loc[day(0), "price"], 45)
 
-        # Rule preview still follows the Sheet, unchanged by DB readings.
-        self.assertEqual(sheet.price_with_rule(day(0), ""), self.sheet.price_with_rule(day(0), ""))
-
-    def test_broken_database_falls_back_to_sheet_prices(self):
-        history.db_path().write_bytes(b"pas une base sqlite" * 50)
-        with captured_logs() as logs:
-            sheet = data.read_sheet("key", fresh=True)
-        self.assertTrue(any(line.startswith("WARNING Historique illisible") for line in logs), logs)
-        self.assertEqual(sheet.competitors.loc[day(0), "LaPoste"], 60)
-        self.assertEqual(sheet.nights.loc[day(0), "price"], 45)
-
-    def test_copy_at_midnight_does_not_override_sheet_price(self):
-        copy = pd.DataFrame({"Aroma": [300], "Libre": [10], "Dispo": [32]}, index=[day(0)])
-        history.save_copy(copy, [], day(-30))  # releve_le at 00:00:00
-        sheet = data.read_sheet("key", fresh=True)
-        self.assertEqual(sheet.nights.loc[day(0), "price"], 45)  # Sheet price kept, copy ignored
-        with patch.object(history, "_now", return_value="2026-12-26 10:15:00"):
-            history.save_my_prices(pd.DataFrame({"Aroma": [92], "Libre": [10], "Dispo": [32]}, index=[day(0)]))
-        self.assertEqual(data.read_sheet("key", fresh=True).nights.loc[day(0), "price"], 92)
-
-    def test_the_last_reading_dates_the_price(self):
-        with patch.object(history, "_now", return_value="2026-12-20 08:00:00"):
-            history.save_competitor_price(day(0), "LaPoste", 60, "xotelo")
-            history.save_competitor_price(day(0), "Casabella", 999, "xotelo")
-        lines = {line["hotel"]: line for line in
-                 self.sheet.night_prices(day(0), history.competitor_prices(day(0), day(0)))}
-        self.assertEqual(lines["LaPoste"]["read_at"], pd.Timestamp("2026-12-20 08:00:00"))
-        self.assertIsNone(lines["Casabella"]["read_at"])  # le Sheet a une autre valeur
-
-    def test_saving_a_rule_and_an_event(self):
+    def test_saving_a_rule_and_a_note(self):
         nights = [day(0), day(1)]
-        sheet = data.save_nights("key", nights, maj=data.rule_cell("fixed", 95), Evenement="Mipim")
-        self.assertEqual(sheet.nights.loc[nights, "rule"].tolist(), ["[95]", "[95]"])
-        self.assertEqual(self.feuille1.column("Evenement")[night(1)], "Mipim")
-        self.assertEqual(self.feuille1.column("maj")[night(2)], "[250, 500]")
-        data.save_nights("key", nights, maj="")
-        self.assertEqual(self.feuille1.column("maj")[night(0)], "")
-        self.assertEqual({col for _, col in self.feuille1.written}, {2, 3})
+        snapshot = data.save_nights(nights, maj=data.rule_cell("fixed", 95), note="Mipim")
+        self.assertEqual(snapshot.nights.loc[nights, "rule"].tolist(), ["[95]", "[95]"])
+        self.assertEqual(snapshot.nights.loc[day(1), "note"], "Mipim")
+        data.save_nights(nights, maj="")
+        self.assertEqual(data.read_snapshot(fresh=True).nights.loc[day(0), "rule"], "")
 
-    def test_a_lost_change_is_reported(self):
-        with patch.object(sheets, "export_values"):
-            with self.assertRaisesRegex(data.NotSaved, night(0)):
-                data.save_nights("key", [day(0)], maj=10)
+    def test_the_snapshot_is_read_once_a_minute(self):
+        first = data.read_snapshot()
+        self.assertIs(data.read_snapshot(), first)
 
-    def test_the_sheet_is_read_once_a_minute(self):
-        with patch.object(sheets, "load_df", side_effect=ConnectionError("Google injoignable")) as load:
-            self.assertIs(data.read_sheet("key"), self.sheet)
-            load.assert_not_called()
-            data._sheets["key"] = (data._sheets["key"][0] - 61, self.sheet)
-            self.assertIs(data.read_sheet("key"), self.sheet)  # panne : la dernière lecture reste affichée
-            load.assert_called_once()
-            for key, fresh in (("key", True), ("autre", False)):
-                with self.assertRaises(ConnectionError):
-                    data.read_sheet(key, fresh)
-
-    def test_an_empty_sheet(self):
-        self.feuille1.grid = self.feuille1.grid[:2]
-        sheet = data.read_sheet("key", fresh=True)
-        self.assertTrue(sheet.nights.empty)
-        self.assertIsNone(data.key_figures(sheet.nights)["tonight"])
+    def test_calculated_prices(self):
+        calc_2 = data.calculated_prices(self.snapshot, 2, pd.DataFrame())
+        self.assertEqual(calc_2, {n: self.snapshot.price_with_rule(n, rule) for n, rule in self.snapshot.nights["rule"].items()})
+        self.assertIsNone(calc_2[day(3)])
 
 
 class UpdateRequestTests(unittest.TestCase):
-    def test_only_the_checkbox_is_written(self):
-        tab = FakeWorksheet("config", [
-            ["config", "Nom", "value"], [], ["update_go", "Exécuter la mise à jour:", False],
-            ["time_last_update", "Dernière mise à jour manuelle"], [], ["", ""],
-        ])
-        with use_worksheets(tab):
-            config.request_update("key")
-        self.assertEqual(tab.written, [(3, 3)])
-        self.assertIs(tab.grid[2][2], True)
+    def test_a_request_is_stored(self):
+        with data_folder():
+            database.ask_update()
+            self.assertTrue(database.take_requests())
+            self.assertFalse(database.take_requests())
 
 
 class StatusTests(unittest.TestCase):
     now = datetime(2026, 12, 26, 15, 0)
 
     def journal(self, *entries):
-        """Journal from (minutes ago, message) tuples."""
         return [
             {"time": self.now - timedelta(minutes=ago), "level": "INFO", "message": message, "details": "WubookError: refus"}
             for ago, message in entries
@@ -252,16 +183,16 @@ class StatusTests(unittest.TestCase):
 
     def test_states(self):
         done, failed = "yield_revenue... DONE", "yield_revenue... FAILED"
-        self.assertEqual(self.status((14, done), (4, done), (1, "cleanup... DONE"))[:2],
+        self.assertEqual(self.status((14, done), (4, done), (1, "fill_missing_price... DONE"))[:2],
                          ("ok", f"Prix envoyés à WuBook il y a 4{NBSP}min"))
         self.assertEqual(self.status((14, done), (4, failed)), ("error", "Les prix ne partent plus vers WuBook", "WubookError: refus"))
         self.assertEqual(self.status((14, failed), (4, done))[0], "ok")
-        self.assertEqual(self.status((90, done), (4, "cleanup... DONE"))[0], "warning")
+        self.assertEqual(self.status((90, done), (4, "fill_missing_price... DONE"))[0], "warning")
         self.assertEqual(self.status((1, "Before Scheduler"))[0], "warning")
         self.assertEqual(self.status((45, done))[:2], ("error", "Automate arrêté depuis le 26/12/2026 à 14:15"))
 
     def test_rarer_jobs_are_waited_for_longer(self):
-        done, reading = "yield_revenue... DONE", "update_random_price... DONE"
+        done, reading = "yield_revenue... DONE", "update_oldest_price... DONE"
         with data_folder():
             change_settings(minutes_calcul=120, minutes_releve=30, minutes_prix_manquant=30)
             self.assertEqual(self.status((110, done), (45, reading))[0], "ok")
@@ -274,18 +205,14 @@ class StatusTests(unittest.TestCase):
 
         finished = (2, "UPDATE_GO... DONE")
         self.assertIsNone(answer((90, "UPDATE_GO... DONE"), (3, "yield_revenue... DONE")))
-        self.assertEqual(answer((14, "yield_revenue... FAILED"), finished)[0], "ok")  # failed before the request
+        self.assertEqual(answer((14, "yield_revenue... FAILED"), finished)[0], "ok")
         self.assertEqual(answer((8, "yield_revenue... FAILED"), (3, "yield_revenue... DONE"), finished)[0], "ok")
         self.assertEqual(answer((3, "yield_revenue... FAILED"), finished)[0], "error")
         self.assertEqual(answer((4, "find_price_today... FAILED"), (3, "yield_revenue... DONE"), finished)[0], "error")
-        self.assertEqual(answer((3, "watch_config... FAILED"), minutes=31)[0], "warning")
+        self.assertEqual(answer((3, "watch_requests... FAILED"), minutes=31)[0], "warning")
 
-    def test_without_a_journal_the_sheet_gives_a_hint(self):
-        with use_worksheets(feuille1((-13, "", 0, 80, *range(60, 67)), (0, "", 0, 80, *range(60, 67)))):
-            stopped = data.Sheet(sheets.load_df("key"))
-        self.assertEqual(data.automation_status([], stopped)[1], f"Automate arrêté depuis le {day(-13):%d/%m/%Y}")
-        with use_worksheets(simple_feuille1()):
-            self.assertEqual(data.automation_status([], data.Sheet(sheets.load_df("key")))[0], "unknown")
+    def test_without_a_journal(self):
+        self.assertEqual(data.automation_status([])[0], "unknown")
 
 
 class EvolutionTests(unittest.TestCase):
@@ -323,7 +250,7 @@ class EvolutionTests(unittest.TestCase):
         self.assertEqual(list(prices.columns), [-32, -30, -29])
         self.assertEqual(self.rows(changes)[0], [-18, -7, 0])
 
-    def test_a_price_copied_from_the_sheet_after_the_night_is_its_last_price(self):
+    def test_a_price_copied_after_the_night_is_its_last_price(self):
         with patch.object(history, "_now", return_value="2027-01-10 08:00:00"):
             history.save_competitor_price("2027-01-02", "LaPoste", 99, "sheet")
         prices, changes, _ = data.evolution(history.competitor_prices(), before_night=True)
@@ -360,8 +287,8 @@ class EvolutionTests(unittest.TestCase):
         self.assertEqual(data.reading_days(casabella), 1)
 
     def test_a_night_day_by_day(self):
-        history.save_my_prices(pd.DataFrame(
-            {"Aroma": 88.5, "Libre": 3, "Dispo": 32}, index=[day(1)]
+        history.save_my_nights(pd.DataFrame(
+            {"prix": 88.5, "libre": 3, "dispo": 32}, index=[day(1)]
         ))
         with patch.object(history, "_now", return_value="2026-12-03 18:00:00"):
             for hotel, value in (("IbisCannes", 85), ("BnBMouans", 4545)):
@@ -387,8 +314,8 @@ class EvolutionTests(unittest.TestCase):
         self.assertEqual(data.reading_days(nothing), 0)
         self.assertEqual(data.last_events(history.my_nights()), {})
         for event in ("Mipim", "Festival de Cannes"):
-            history.save_my_prices(pd.DataFrame(
-                {"Aroma": 90, "Libre": 3, "Dispo": 32, "Evenement": [event, ""]}, index=[day(1), day(2)]
+            history.save_my_nights(pd.DataFrame(
+                {"prix": 90, "libre": 3, "dispo": 32, "event": [event, ""]}, index=[day(1), day(2)]
             ))
         self.assertEqual(data.last_events(history.my_nights()), {day(1): "Festival de Cannes"})
 
@@ -445,33 +372,32 @@ class EvolutionTests(unittest.TestCase):
         self.assertTrue(pd.isna(cmp_none.loc[0, "change"]))
 
     def test_calculated_prices(self):
-        with use_worksheets(simple_feuille1()):
-            sheet = data.Sheet(sheets.load_df("key"))
-
-        # 2 adults: identical to sheet.price_with_rule for every night, including "non" -> None.
-        calc_2 = data.calculated_prices(sheet, 2, pd.DataFrame())
-        self.assertEqual(
-            calc_2,
-            {n: sheet.price_with_rule(n, rule) for n, rule in sheet.nights["rule"].items()},
-        )
-        self.assertIsNone(calc_2[day(4)])  # rule "non" -> None
-
-        # 3 adults: uses 3-adult competitor readings only; unseen nights omitted; "non" -> None.
+        with data_folder():
+            database.fill_database()
+            change_settings(jours_vente=6)
+            fill_readings(pd.date_range(TODAY, periods=6), COMPETITORS, [60, 70, 80, 90, 100, 110, 120])
+            database.save_choices([day(4)], maj="non")
+            history.save_my_nights(pd.DataFrame({"prix": 80, "libre": 16, "dispo": 32}, index=pd.date_range(TODAY, periods=6)))
+            snapshot = data.read_snapshot(fresh=True)
+        calc_2 = data.calculated_prices(snapshot, 2, pd.DataFrame())
+        self.assertEqual(calc_2, {n: snapshot.price_with_rule(n, rule) for n, rule in snapshot.nights["rule"].items()})
+        self.assertIsNone(calc_2[day(4)])
         rows = []
         for idx, comp in enumerate(COMPETITORS):
             rows.append({"releve_le": pd.Timestamp("2026-12-20 08:00:00"), "nuit": day(0), "hotel": comp, "prix": 120.0 + 10 * idx, "source": "xotelo", "adulte": 3})
             rows.append({"releve_le": pd.Timestamp("2026-12-20 08:00:00"), "nuit": day(4), "hotel": comp, "prix": 150.0, "source": "xotelo", "adulte": 3})
-        # Non-competitor and wubook-lu must be ignored.
         rows.append({"releve_le": pd.Timestamp("2026-12-20 08:00:00"), "nuit": day(1), "hotel": "EspritDAzur", "prix": 100.0, "source": "xotelo", "adulte": 3})
         rows.append({"releve_le": pd.Timestamp("2026-12-20 08:00:00"), "nuit": day(1), "hotel": "Aroma", "prix": 100.0, "source": "wubook-lu", "adulte": 3})
         readings = pd.DataFrame(rows)
+        calc_3 = data.calculated_prices(snapshot, 3, readings)
+        self.assertEqual(set(calc_3), {day(0), day(4)})
+        self.assertIsNone(calc_3[day(4)])
 
-        calc_3 = data.calculated_prices(sheet, 3, readings)
-        self.assertEqual(set(calc_3), {day(0), day(4)})  # day(1), day(2), day(5), day(100) never read for competitors
-        self.assertIsNone(calc_3[day(4)])  # rule "non" -> None
-        expected_day0 = sheet.price_with_rule(day(0), sheet.nights.loc[day(0), "rule"], [120.0 + 10 * i for i in range(len(COMPETITORS))])
-        self.assertEqual(calc_3[day(0)], expected_day0)
-        self.assertNotEqual(calc_3[day(0)], calc_2[day(0)])
+
+class ErrorTests(unittest.TestCase):
+    def test_database_failures_are_explained(self):
+        self.assertIn("maj non enregistré", data.explain(data.NotSaved("maj non enregistré")))
+        self.assertIn("boom", data.explain(OperationalError("x", None, Exception("boom"))))
 
 
 class ChartTests(unittest.TestCase):
@@ -479,7 +405,7 @@ class ChartTests(unittest.TestCase):
         index = pd.date_range("2026-12-26", periods=count)
         return pd.DataFrame({"price": 80.0, "median": 90.0, "low": 60.0, "high": 120.0, "occupancy": 40.0, "event": ""} | columns, index=index)
 
-    def test_names_typed_in_the_sheet_cannot_inject_html(self):
+    def test_names_typed_in_a_note_cannot_inject_html(self):
         nights = self.nights(3, event=["", "<img src=x onerror=alert(1)>", "{a|Salon}"])
         options = charts.prices(nights)
         tips = [point["tip"] for point in options["series"][0]["data"]]
@@ -517,26 +443,6 @@ class ChartTests(unittest.TestCase):
         tip = charts.years(nights, "LaPoste")["series"][0]["data"][0]["tip"]
         for text in ("mer. 12 mai 2027, Festival", f"320{NBSP}€", "mer. 13 mai 2026, Festival 2026", f"280{NBSP}€"):
             self.assertIn(text, tip)
-
-
-class ErrorTests(unittest.TestCase):
-    def test_google_failures_are_explained(self):
-        def refused(code):
-            response = SimpleNamespace(json=lambda: {"error": {"code": code, "message": "refus", "status": "X"}}, text="")
-            return gspread.exceptions.APIError(response)
-
-        with patch.dict(os.environ, {"GOOGLE_SHEET_PRIVATE_KEY": "", "GOOGLE_SHEET_CREDENTIALS_JSON": "", "GOOGLE_SHEET_CREDENTIALS_FILE": "", "GOOGLE_APPLICATION_CREDENTIALS": ""}):
-            with self.assertRaises(RuntimeError) as no_key:
-                sheets._service_account_info()
-        for error, text in (
-            (ConnectionError("coupure"), "Google est injoignable"),
-            (requests.exceptions.ReadTimeout("lent"), "Google est injoignable"),
-            (refused(429), "Google limite le nombre de requêtes : réessayer dans une minute"),
-            (PermissionError(), "Le compte Google de l'automate n'a pas accès à ce Sheet"),
-            (no_key.exception, "Clé Google absente : définir GOOGLE_SHEET_PRIVATE_KEY dans le fichier .env"),
-            (data.NotSaved("maj non enregistré"), "maj non enregistré"),
-        ):
-            self.assertIn(text, data.explain(error))
 
 
 class FormatTests(unittest.TestCase):

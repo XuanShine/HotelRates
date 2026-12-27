@@ -129,7 +129,7 @@ class ApiTests(unittest.TestCase):
             history.save_competitor_price(today, "IbisCannes", 92, "agoda")  # available now
             history.save_prices_by_adults(today, [("Aroma", 2, 95)])
         with patch.object(history, "_now", return_value="2026-12-20 12:05:00"):
-            history.save_my_prices(history.pd.DataFrame({"Aroma": [84], "Libre": [10], "Dispo": [32]}, index=[history.pd.Timestamp(today)]))
+            history.save_my_nights(history.pd.DataFrame({"prix": [84], "libre": [10], "dispo": [32]}, index=[history.pd.Timestamp(today)]))
 
         # Default nuit_min is today (yesterday excluded); Aroma has both wubook and public readings.
         latest = self.client.get("/prix/derniers").json()

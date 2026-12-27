@@ -13,7 +13,7 @@ from sqlalchemy.exc import IntegrityError, OperationalError
 
 sys.path[:0] = [str(Path(__file__).resolve().parents[1] / "src"), str(Path(__file__).parent)]
 
-from fakes import FakeWorksheet, captured_logs, data_folder, night, use_hotels, use_worksheets
+from fakes import captured_logs, data_folder, night, use_hotels
 from hotelrates import database, history, scheduler, veille_competitive
 
 TODAY = pd.Timestamp.now().normalize()
@@ -33,7 +33,7 @@ class HistoryTests(unittest.TestCase):
         self.folder = Path(self.enterContext(data_folder()))
 
     def my_nights(self, **columns):
-        nights = {"Aroma": [80, 90], "Libre": [32, 30], "Dispo": 32, "maj": ["", 25.0], "Evenement": ["", "Mipim"]}
+        nights = {"prix": [80, 90], "libre": [32, 30], "dispo": 32, "maj": ["", 25.0], "event": ["", "Mipim"]}
         return pd.DataFrame(nights | columns, index=[day(0), day(1)])
 
     def test_nothing_recorded_yet(self):
@@ -67,17 +67,17 @@ class HistoryTests(unittest.TestCase):
 
     def test_only_changes_of_my_nights_are_kept(self):
         with at("2026-12-26 10:00:00"):
-            self.assertEqual(history.save_my_prices(self.my_nights()), 4)  # 2 prices + 2 night states
+            self.assertEqual(history.save_my_nights(self.my_nights()), 4)  # 2 prices + 2 night states
         with at("2026-12-26 10:10:00"):
-            self.assertEqual(history.save_my_prices(self.my_nights()), 0)
+            self.assertEqual(history.save_my_nights(self.my_nights()), 0)
         with at("2026-12-26 10:20:00"):
-            self.assertEqual(history.save_my_prices(self.my_nights(Libre=[31, 30])), 1)  # 1 etatnuit
+            self.assertEqual(history.save_my_nights(self.my_nights(libre=[31, 30])), 1)  # 1 etatnuit
         with at("2026-12-26 10:30:00"):
-            self.assertEqual(history.save_my_prices(self.my_nights(Libre=[31, 30], maj=["", ""])), 1)  # 1 etatnuit
+            self.assertEqual(history.save_my_nights(self.my_nights(libre=[31, 30], maj=["", ""])), 1)  # 1 etatnuit
         with at("2026-12-26 10:40:00"):
-            self.assertEqual(history.save_my_prices(self.my_nights()), 2)  # 2 etatnuit
+            self.assertEqual(history.save_my_nights(self.my_nights()), 2)  # 2 etatnuit
         with at("2026-12-26 10:50:00"):
-            self.assertEqual(history.save_my_prices(self.my_nights(Aroma=[85, 90])), 1)  # 1 prixhotel
+            self.assertEqual(history.save_my_nights(self.my_nights(prix=[85, 90])), 1)  # 1 prixhotel
 
         self.assertEqual(history.my_prices(first=day(1))["prix"].tolist(), [90])
         self.assertEqual(history.my_prices(first=day(0), last=day(0))["prix"].tolist(), [80, 85])
@@ -86,13 +86,13 @@ class HistoryTests(unittest.TestCase):
         self.assertEqual(last["maj"], "25")
 
     def test_my_price_is_the_one_sent_to_wubook(self):
-        nights = self.my_nights(Aroma=[3245, 12.345]).rename(index={day(1): day(-1)})
-        history.save_my_prices(nights)
-        self.assertEqual(history.my_prices()["prix"].tolist(), [600])  # yesterday is over
+        nights = self.my_nights(prix=[3245, 12.345]).rename(index={day(1): day(-1)})
+        history.save_my_nights(nights)
+        self.assertEqual(history.my_prices()["prix"].tolist(), [3245])  # yesterday is over, clipping is done before send
 
     def test_my_sent_and_public_prices_are_never_mixed(self):
         with at("2026-12-26 08:00:00"):
-            history.save_my_prices(self.my_nights())
+            history.save_my_nights(self.my_nights())
         with at("2026-12-26 08:30:00"):
             history.save_read_prices({2: {day(0): 82.5}, 1: {day(0): 70.0}})
         with at("2026-12-26 09:00:00"):
@@ -128,7 +128,7 @@ class HistoryTests(unittest.TestCase):
 
         # Same second as a sent price (wubook): wubook-lu must not overwrite it.
         with at("2026-12-26 11:00:00"):
-            history.save_my_prices(self.my_nights(Aroma=[80, 90]))
+            history.save_my_nights(self.my_nights(prix=[80, 90]))
             self.assertEqual(history.save_read_prices({2: {day(0): 99.0}}), 0)
         sent = history.my_prices(day(0), day(0))
         self.assertEqual(sent["prix"].tolist(), [80.0])
@@ -139,7 +139,7 @@ class HistoryTests(unittest.TestCase):
         with at("2026-12-26 08:00:00"):
             history.save_competitor_price(day(0), "LaPoste", 80, "xotelo")
             history.save_competitor_price(day(0), "IbisCannes", None, "xotelo")
-            history.save_my_prices(pd.DataFrame({"Aroma": [85], "Libre": [10], "Dispo": [32]}, index=[day(0)]))
+            history.save_my_nights(pd.DataFrame({"prix": [85], "libre": [10], "dispo": [32]}, index=[day(0)]))
         with at("2026-12-26 12:00:00"):
             history.save_competitor_price(day(0), "LaPoste", None, "xotelo")  # now sold out
             history.save_competitor_price(day(0), "IbisCannes", 90, "agoda")  # now has an offer
@@ -253,77 +253,26 @@ class RecordingTests(unittest.TestCase):
 
     def setUp(self):
         self.folder = Path(self.enterContext(data_folder()))
-        self.feuille1 = FakeWorksheet("Feuille1", [
-            ["  ", "maj", "LaPoste", "IbisCannes", "IbisMouans", "Casabella"],
-            [night(-1), "", 60, 70, 80, ""],
-            [night(0), "", 70, 4545, 90, ""],
-        ])
         self.enterContext(use_hotels(LaPoste="g1-d1", IbisCannes="g1-d2", IbisMouans="g1-d3", Casabella="g1-d4"))
-        self.enterContext(use_worksheets(self.feuille1))
 
-    def test_the_sheet_fills_what_the_history_lacks(self):
-        with at("2026-12-25 10:00:00"):
-            history.save_competitor_price(day(0), "LaPoste", 75, "xotelo")  # the first start could not read the Sheet
-            history.save_competitor_price(day(0), "IbisMouans", None, "xotelo")  # no offer already known: sheet does not override
-        with at("2026-12-26 10:00:00"):
-            scheduler.start_history("key")
-            scheduler.start_history("key")
-        found = history.competitor_prices()
-        self.assertEqual(found["source"].tolist(), ["xotelo", "xotelo"] + ["sheet"] * 3)
-        by_hotel = found.groupby("hotel")["prix"].apply(lambda s: [None if pd.isna(v) else v for v in s]).to_dict()
-        self.assertEqual(by_hotel, {"IbisCannes": [70], "IbisMouans": [None, 80], "LaPoste": [75, 60]})
-
-    def test_an_old_copy_of_the_sheet_is_taken_once_with_its_date(self):
-        copy = FakeWorksheet("Copie", [
-            ["", "Evenement", "maj", "Dispo", "Libre", "Aroma", "LaPoste", "IbisCannes"],
-            [night(-200), "Festival", 20, 24, 4, 98.44, 88, 251],
-            [night(0), "", "", 32, 30, 3000, 65, 4545],
-        ])
-        copies = {"Copie": date(2026, 5, 16)}
-        with use_worksheets(self.feuille1, copy):
-            scheduler.start_history("key", copies)
-        scheduler.start_history("key", copies)  # the tab can be deleted afterwards
-
-        found = history.competitor_prices()
-        old = found[found["releve_le"] == "2026-05-16"]
-        self.assertEqual(old[["nuit", "hotel", "prix", "source"]].values.tolist(), [
-            [day(-200), "IbisCannes", 251, "sheet"], [day(-200), "LaPoste", 88, "sheet"], [day(0), "LaPoste", 65, "sheet"],
-        ])
-        self.assertEqual(history.competitor_prices(day(0), day(0), "LaPoste")["prix"].tolist(), [65, 70])
-        mine = history.my_prices()
-        self.assertEqual(mine["releve_le"].unique().tolist(), [pd.Timestamp("2026-05-16")])
-        self.assertEqual(mine["prix"].tolist(), [98.44, 600])
-        nights = history.my_nights()
-        self.assertEqual(nights[["libre", "dispo"]].values.tolist(), [[4, 24], [30, 32]])
-        self.assertEqual((nights["maj"][0], nights["evenement"][0]), ("20", "Festival"))
-
-    def test_a_missing_copy_is_told_and_the_sheet_is_still_taken(self):
-        with captured_logs() as logs:
-            scheduler.start_history("key", {"Copie": date(2026, 5, 16)})
-        self.assertEqual(len(history.competitor_prices()), 5)
-        self.assertTrue([line for line in logs if line.startswith("ERROR start_history... FAILED")], logs)
-
-    def test_each_price_is_recorded_with_its_source_even_if_the_sheet_fails(self):
+    def test_each_price_is_recorded_with_its_source(self):
         def fetch(hotel, tr_key, night):
             return {"g1-d1": (75, "xotelo"), "g1-d2": (0, None)}.get(tr_key, (95, "agoda"))
 
         with patch.object(veille_competitive, "fetch_price", fetch):
-            with patch.object(scheduler.sheets, "export_values", side_effect=ConnectionError("Sheets injoignable")):
-                scheduler.schedule_find_price_today("key")
+            scheduler.find_price_today()
         found = history.competitor_prices(day(0), day(0))
         self.assertEqual(
             sorted(found[["hotel", "prix", "source"]].values.tolist()),
             [["Casabella", 95, "agoda"], ["IbisMouans", 95, "agoda"], ["LaPoste", 75, "xotelo"]],
         )
 
-    def test_a_broken_history_does_not_stop_the_prices(self):
+    def test_a_broken_history_stops_the_reading_job(self):
         history.db_path().write_bytes(b"ceci n'est pas une base SQLite" * 100)
         with patch.object(veille_competitive, "fetch_price", return_value=(75, "xotelo")):
             with captured_logs() as logs:
-                scheduler.schedule_find_price_today("key")
-        self.assertEqual(self.feuille1.column("LaPoste")[night(0)], 75)
-        self.assertIn("INFO find_price_today... DONE\n", logs)
-        self.assertTrue([line for line in logs if line.startswith("ERROR Historique non enregistré")], logs)
+                scheduler.find_price_today()
+        self.assertTrue([line for line in logs if "FAILED" in line], logs)
 
 
 if __name__ == "__main__":

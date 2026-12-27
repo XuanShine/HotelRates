@@ -15,7 +15,7 @@ from sqlmodel import select
 
 sys.path[:0] = [str(Path(__file__).resolve().parents[1] / "src"), str(Path(__file__).parent)]
 
-from fakes import COMPETITORS, FakeWorksheet, captured_logs, change_settings, data_folder, night, use_worksheets
+from fakes import COMPETITORS, captured_logs, change_settings, data_folder, fill_readings, night
 from hotelrates import database, history, price, scheduler, veille_competitive
 from hotelrates.limits import price_bounds
 from hotelrates.models import Hotel, Settings, TypeChambre
@@ -32,8 +32,7 @@ class HotelsTests(unittest.TestCase):
         self.addCleanup(schedule.clear)
 
     def test_the_first_start_fills_the_database(self):
-        with patch.object(scheduler, "read_clients", return_value={}):
-            scheduler.load_clients()
+        scheduler.plan_jobs()
         with closing(sqlite3.connect(history.db_path())) as db:
             rows = db.execute("SELECT short, mon_hotel, concurrent FROM hotel ORDER BY rowid").fetchall()
         self.assertEqual(rows, [("Aroma", 1, 0), *((short, 0, 1) for short in COMPETITORS), ("EspritDAzur", 0, 0)])
@@ -47,11 +46,8 @@ class HotelsTests(unittest.TestCase):
         with closing(sqlite3.connect(history.db_path())) as db:
             self.assertEqual(db.execute("PRAGMA user_version").fetchone(), (1,))
         self.assertEqual(history.summary()["count"], 0)
-        df = pd.DataFrame({"LaPoste": [75, 80]}, index=pd.to_datetime(["2027-05-12", "2027-05-13"]))
-        with captured_logs() as logs:
-            saved = history.save_sheet_prices(df, {"LaPoste": "g1380878-d2184159"})
-        self.assertEqual(logs, [])
-        self.assertGreater(saved, 0)
+        history.save_competitor_price("2027-05-12", "LaPoste", 75, "xotelo")
+        history.save_competitor_price("2027-05-13", "LaPoste", 80, "xotelo")
         self.assertEqual(history.competitor_prices()["prix"].tolist(), [75.0, 80.0])
 
     def test_simultaneous_starts_fill_the_database_without_error(self):
@@ -89,11 +85,12 @@ class HotelsTests(unittest.TestCase):
 
     def test_only_competitors_count_in_my_price(self):
         def my_price():
-            df = pd.DataFrame(index=[pd.Timestamp.now().normalize() + pd.Timedelta(days=100)])
-            df[["maj", "Dispo", "Libre", "Aroma"]] = [None, 32, 32, 77]
-            df[COMPETITORS] = [60, 70, 80, 90, 100, 110, 120]
-            df["EspritDAzur"] = 50
-            return price.calcul_price_df(df)["Aroma"].iloc[0]
+            nuit = pd.Timestamp.now().normalize() + pd.Timedelta(days=100)
+            fill_readings([nuit], COMPETITORS, [60, 70, 80, 90, 100, 110, 120])
+            history.save_competitor_price(nuit, "EspritDAzur", 50, "xotelo")
+            nuits = pd.DataFrame({"maj": "", "libre": 32, "dispo": 32}, index=[nuit])
+            market = price.prix_concurrents(history.public_prices(nuit, nuit, adults=2), nuits.index)
+            return price.calcul_prix(nuits, market)["prix"].iloc[0]
 
         self.assertEqual(my_price(), 82.5)
         with database.open_session() as session:
@@ -103,11 +100,10 @@ class HotelsTests(unittest.TestCase):
         self.assertEqual(logs, [])
 
     def test_hotels_that_do_not_count_are_followed_too(self):
-        sheet = FakeWorksheet("Feuille1", [["  ", "maj", "Aroma"], [night(0), "", 80]])
-        with use_worksheets(sheet), patch.object(veille_competitive, "fetch_price", return_value=(75, "xotelo")) as fetch:
-            scheduler.schedule_find_price_today("key")
-        self.assertEqual(sheet.grid[0], ["  ", "maj", "Aroma", *COMPETITORS, "EspritDAzur"])
-        self.assertEqual(sheet.grid[1], [night(0), "", 80, *[75] * 8])
+        with patch.object(veille_competitive, "fetch_price", return_value=(75, "xotelo")) as fetch:
+            scheduler.find_price_today()
+        found = set(history.competitor_prices()["hotel"])
+        self.assertEqual(found, set(COMPETITORS) | {"EspritDAzur"})
         self.assertIn(("EspritDAzur", "g187234-d197206"), [call.args[:2] for call in fetch.call_args_list])
 
     def test_the_own_site_of_a_hotel_comes_first(self):
@@ -523,7 +519,6 @@ class SettingsTests(unittest.TestCase):
         for name in ("MIN_PRICE", "MAX_PRICE"):
             os.environ.pop(name, None)
         self.enterContext(patch.object(scheduler, "_applied_settings", None))
-        self.enterContext(patch.object(scheduler, "start_history"))
         schedule.clear()
         self.addCleanup(schedule.clear)
 
@@ -543,17 +538,17 @@ class SettingsTests(unittest.TestCase):
         self.assertEqual(price_bounds(), (50, 400))
 
     def test_impossible_settings_are_refused(self):
-        for wrong in ({"prix_min": 700}, {"prix_min": 0}, {"minutes_calcul": 0}, {"minutes_adultes": 0}, {"jours_suivis": 0}, {"id": 2},
+        for wrong in ({"prix_min": 700}, {"prix_min": 0}, {"minutes_calcul": 0}, {"minutes_adultes": 0}, {"jours_suivis": 0}, {"jours_vente": 0}, {"id": 2},
                       {"heure_ce_soir": "25:00"}, {"heure_ce_soir": "1:10"}):
             with self.assertRaises(IntegrityError, msg=wrong):
                 change_settings(**wrong)
         self.assertEqual(database.read_settings(), Settings())
 
     def test_the_scheduler_follows_the_settings(self):
-        scheduler.load_clients()
+        scheduler.plan_jobs()
         first = {
-            "watch_config": 2, "cleanup": "00:05", "watch_settings": 1, "yield_revenue": 10, "read_my_prices": 10,
-            "update_random_price": 10, "fill_one_missing_price_random": (7, 13), "update_prices_by_adults": 30,
+            "watch_requests": 10, "watch_settings": 1, "yield_revenue": 10, "read_my_prices": 10,
+            "update_oldest_price": 10, "fill_missing_price": (7, 13), "update_prices_by_adults": 30,
             "find_price_today": "01:10",
         }
         self.assertEqual((self.jobs(), len(schedule.get_jobs())), (first, len(first)))
@@ -571,33 +566,23 @@ class SettingsTests(unittest.TestCase):
             scheduler.watch_settings()
         self.assertEqual(len(logs), 1)
         self.assertEqual((self.jobs(), len(schedule.get_jobs())), (first | {
-            "yield_revenue": 20, "read_my_prices": 20, "update_random_price": 5,
-            "fill_one_missing_price_random": (42, 78), "update_prices_by_adults": 45, "find_price_today": "03:30",
+            "yield_revenue": 20, "read_my_prices": 20, "update_oldest_price": 5,
+            "fill_missing_price": (42, 78), "update_prices_by_adults": 45, "find_price_today": "03:30",
         }, len(first)))
-        reading, = [job for job in schedule.get_jobs() if scheduler._job_name(job.job_func) == "update_random_price"]
-        self.assertEqual(reading.job_func.args[1], 30)
+        reading, = [job for job in schedule.get_jobs() if scheduler._job_name(job.job_func) == "update_oldest_price"]
+        self.assertEqual(reading.job_func.args, (30,))
         adults_job, = [job for job in schedule.get_jobs() if scheduler._job_name(job.job_func) == "update_prices_by_adults"]
         self.assertEqual(adults_job.job_func.args, (30,))
 
-    def test_adults_job_is_scheduled_once_even_with_multiple_clients(self):
-        clients = {"A": {"key": "k1", "veille": True}, "B": {"key": "k2", "veille": True}}
-        with patch.object(scheduler, "read_clients", return_value=clients):
-            scheduler.watch_settings()
-        adults_jobs = [job for job in schedule.get_jobs() if scheduler._job_name(job.job_func) == "update_prices_by_adults"]
-        self.assertEqual(len(adults_jobs), 1)
 
-    def test_read_my_prices_job_is_scheduled_once_even_with_multiple_clients(self):
-        clients = {"A": {"key": "k1", "channelManager": True}, "B": {"key": "k2", "channelManager": True}}
-        with patch.object(scheduler, "read_clients", return_value=clients):
-            scheduler.watch_settings()
-        read_jobs = [job for job in schedule.get_jobs() if scheduler._job_name(job.job_func) == "read_my_prices"]
-        self.assertEqual(len(read_jobs), 1)
 
     def test_the_price_limits_apply_to_the_next_computation(self):
-        df = pd.DataFrame({"maj": "[900]", "Dispo": 32, "Libre": 32, "Aroma": 80}, index=[pd.Timestamp.now().normalize()])
-        self.assertEqual(price.calcul_price_df(df.copy())["Aroma"].iloc[0], 600)
+        nuit = pd.Timestamp.now().normalize()
+        nuits = pd.DataFrame({"maj": "[900]", "libre": 32, "dispo": 32}, index=[nuit])
+        market = pd.DataFrame(index=[nuit])
+        self.assertEqual(price.calcul_prix(nuits, market)["prix"].iloc[0], 600)
         change_settings(prix_max=250)
-        self.assertEqual(price.calcul_price_df(df.copy())["Aroma"].iloc[0], 250)
+        self.assertEqual(price.calcul_prix(nuits, market)["prix"].iloc[0], 250)
 
 
 class ModelTests(unittest.TestCase):
@@ -671,8 +656,9 @@ class ModelTests(unittest.TestCase):
 
             with captured_logs() as logs:
                 database.fill_database()
-            self.assertEqual(len(logs), 1, logs)
+            self.assertEqual(len(logs), 2, logs)
             self.assertIn("hotelrates-avant-tva-", logs[0])
+            self.assertIn("1 nuit reprise", logs[1])
 
             with closing(sqlite3.connect(history.db_path())) as db:
                 tables = {name for name, in db.execute("SELECT name FROM sqlite_master WHERE type='table'")}
@@ -682,6 +668,92 @@ class ModelTests(unittest.TestCase):
                 self.assertEqual(db.execute("SELECT COUNT(*) FROM etatnuit").fetchone(), (1,))
             self.assertEqual(len(database.read_hotels()), 2)
             self.assertEqual(database.read_settings().prix_min, 55)
+
+
+class ChoiceMigrationTests(unittest.TestCase):
+    def setUp(self):
+        self.enterContext(data_folder())
+
+    def _etat(self, nuit, maj=None, evenement=None, hotel="Aroma", releve="2026-12-20 10:00:00"):
+        with closing(sqlite3.connect(history.db_path())) as db:
+            db.execute(
+                "INSERT INTO etatnuit (releve_le, nuit, hotel, libre, dispo, maj, evenement) VALUES (?, ?, ?, 10, 32, ?, ?)",
+                (releve, nuit, hotel, maj, evenement),
+            )
+            db.commit()
+
+    def test_rules_notes_and_frozen_prices_are_taken_once(self):
+        database.fill_database()
+        today = pd.Timestamp.now().normalize()
+        coming = (today + pd.Timedelta(days=3)).strftime("%Y-%m-%d")
+        past = (today - pd.Timedelta(days=2)).strftime("%Y-%m-%d")
+        frozen = (today + pd.Timedelta(days=4)).strftime("%Y-%m-%d")
+        self._etat(coming, "20", "Festival")
+        self._etat(past, "10", "Ancien")
+        self._etat(frozen, "NON", None)
+        history.save_my_nights(pd.DataFrame({"prix": [300], "libre": [8], "dispo": [32], "maj": ["non"], "event": [""]}, index=[pd.Timestamp(frozen)]))
+        with closing(sqlite3.connect(history.db_path())) as db:
+            db.execute("DROP TABLE choixnuit")
+            db.commit()
+        with captured_logs() as logs:
+            database.fill_database()
+        self.assertTrue(any("reprise" in line for line in logs), logs)
+        choices = database.read_choices()
+        self.assertEqual((choices[coming].maj, choices[coming].note), ("20", "Festival"))
+        self.assertNotIn(past, choices)
+        self.assertEqual(choices[frozen].maj, "[300]")
+        database.save_choices([coming], maj="", note="")
+        database.fill_database()
+        self.assertNotIn(coming, database.read_choices())
+
+    def test_a_frozen_rule_without_a_known_price_stays_non(self):
+        database.fill_database()
+        coming = (pd.Timestamp.now().normalize() + pd.Timedelta(days=2)).strftime("%Y-%m-%d")
+        self._etat(coming, "non", None)
+        with closing(sqlite3.connect(history.db_path())) as db:
+            db.execute("DROP TABLE choixnuit")
+            db.commit()
+        database.fill_database()
+        self.assertEqual(database.read_choices()[coming].maj, "non")
+
+    def test_a_new_database_and_one_without_jours_vente(self):
+        database.fill_database()
+        self.assertEqual(database.read_choices(), {})
+        self.assertEqual(database.read_settings().jours_vente, 365)
+        with closing(sqlite3.connect(history.db_path())) as db:
+            db.execute("CREATE TABLE reglages_old AS SELECT id, jours_suivis, minutes_releve, minutes_prix_manquant, minutes_adultes, heure_ce_soir, minutes_calcul, prix_min, prix_max FROM reglages")
+            db.execute("DROP TABLE reglages")
+            db.execute("ALTER TABLE reglages_old RENAME TO reglages")
+            db.commit()
+        database.fill_database()
+        self.assertEqual(database.read_settings().jours_vente, 365)
+
+    def test_two_simultaneous_openings_take_choices_once(self):
+        database.fill_database()
+        coming = (pd.Timestamp.now().normalize() + pd.Timedelta(days=1)).strftime("%Y-%m-%d")
+        self._etat(coming, "15", "Note")
+        with closing(sqlite3.connect(history.db_path())) as db:
+            db.execute("DROP TABLE choixnuit")
+            db.commit()
+        ready = threading.Barrier(2)
+
+        def start():
+            ready.wait()
+            database.fill_database()
+
+        threads = [threading.Thread(target=start) for _ in range(2)]
+        for thread in threads:
+            thread.start()
+        for thread in threads:
+            thread.join()
+        self.assertEqual(database.read_choices()[coming].maj, "15")
+        with closing(sqlite3.connect(history.db_path())) as db:
+            self.assertEqual(db.execute("SELECT COUNT(*) FROM choixnuit").fetchone(), (1,))
+
+    def test_read_choices_raises_when_the_database_is_broken(self):
+        history.db_path().write_bytes(b"ceci n'est pas une base SQLite" * 100)
+        with self.assertRaises(Exception):
+            database.read_choices()
 
 
 if __name__ == "__main__":

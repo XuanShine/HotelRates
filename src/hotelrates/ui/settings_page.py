@@ -45,7 +45,7 @@ def _hotel_fields(hotel):
         "etoiles": _styled(ui.select(STARS, label="Étoiles", value=hotel.etoiles, clearable=True)),
         "chambres": _styled(
             ui.number("Chambres", value=hotel.chambres, step=1),
-            "Pour mémoire : le calcul des prix lit la colonne Dispo du Sheet" if hotel.mon_hotel else "",
+            "Sert à calculer le taux d'occupation, donc mes prix" if hotel.mon_hotel else "",
         ),
         "note_booking": _styled(ui.number("Note Booking", value=hotel.note_booking, step=0.1, suffix="/ 10")),
         "note_google": _styled(ui.number("Note Google", value=hotel.note_google, step=0.1, suffix="/ 5")),
@@ -88,20 +88,18 @@ def my_hotel_page():
         with ui.column().classes("card gap-4"):
             with ui.element("div").classes(GRID):
                 fields = _hotel_fields(hotel)
-            ui.label(f"Dans le Google Sheet, ses prix sont dans la colonne {hotel.short}.").classes("muted")
             button = ui.button("Enregistrer", on_click=save).props("unelevated no-caps").classes("self-end")
 
 
 # --- Liste des hôtels ---
 
 def hotels_page():
-    with theme.frame("/parametres/hotels") as (_, sheet_key):
-        HotelsView(sheet_key)
+    with theme.frame("/parametres/hotels"):
+        HotelsView()
 
 
 class HotelsView:
-    def __init__(self, sheet_key):
-        self.sheet_key = sheet_key
+    def __init__(self):
         with ui.row().classes("w-full items-center gap-x-4 gap-y-2"):
             ui.label("Liste des hôtels").classes("text-xl font-semibold")
             self.count = ui.label().classes("muted")
@@ -145,10 +143,10 @@ class HotelsView:
     def open(self, hotel):
         """Fiche d'un hôtel. Sans identifiant, c'est un ajout."""
         async def save():
-            action = (settings.save_hotel, hotel.id) if hotel.id else (settings.add_hotel, self.sheet_key)
+            action = (settings.save_hotel, hotel.id) if hotel.id else (settings.add_hotel,)
             if await _save(button, fields, *action):
                 ui.notify(f"{fields['name'].value} enregistré" if hotel.id else
-                          "Hôtel ajouté. Sa colonne apparaîtra dans le Sheet au prochain relevé.", type="positive")
+                          "Hôtel ajouté. Ses prix seront relevés au prochain passage.", type="positive")
                 self.dialog.close()
                 self.show()
 
@@ -158,11 +156,11 @@ class HotelsView:
 
         self.dialog.clear()
         with self.dialog, ui.card().classes("w-full !max-w-[640px] p-5 gap-4"):
-            theme.dialog_header(self.dialog, hotel.name or "Ajouter un hôtel", f"Colonne {hotel.short} du Sheet" if hotel.id else "")
+            theme.dialog_header(self.dialog, hotel.name or "Ajouter un hôtel", f"Nom court {hotel.short}" if hotel.id else "")
             with ui.element("div").classes(GRID):
                 fields = _hotel_fields(hotel)
                 if not hotel.id:
-                    fields["short"] = _styled(ui.input("Titre de sa colonne dans le Sheet"), "Ne pourra plus changer")
+                    fields["short"] = _styled(ui.input("Nom court"), "Ne pourra plus changer")
                     fields["name"].on("blur", suggest)
             with ui.column().classes("w-full gap-0"):
                 fields["concurrent"] = ui.checkbox("C'est un concurrent", value=bool(hotel.concurrent))
@@ -177,7 +175,7 @@ class HotelsView:
     async def remove(self, hotel):
         with ui.dialog() as question, ui.card().classes("p-5 gap-3"):
             ui.label(f"Retirer {hotel.name} ?").classes("text-lg font-semibold")
-            ui.label("Ses prix ne seront plus relevés. Son historique et sa colonne du Sheet restent en place.")
+            ui.label("Ses prix ne seront plus relevés. Son historique reste en place.")
             with ui.row().classes("w-full justify-end"):
                 ui.button("Annuler", on_click=question.close).props("flat no-caps")
                 ui.button("Retirer de la liste", on_click=lambda: question.submit(True)).props("unelevated no-caps color=negative")
@@ -303,13 +301,12 @@ class WubookView:
 # --- Autres paramètres ---
 
 def other_settings_page():
-    with theme.frame("/parametres/reglages") as (_, sheet_key):
-        OtherSettingsView(sheet_key)
+    with theme.frame("/parametres/reglages"):
+        OtherSettingsView()
 
 
 class OtherSettingsView:
-    def __init__(self, sheet_key):
-        self.sheet_key = sheet_key
+    def __init__(self):
         self.hotels = len(followed())
         current = read_settings()
 
@@ -327,7 +324,7 @@ class OtherSettingsView:
                 self.fields |= {
                     "jours_suivis": _styled(ui.number("Nuits suivies", value=current.jours_suivis, step=10, suffix="nuits",
                                                       on_change=self.preview), "À partir de ce soir"),
-                    "minutes_releve": every("minutes_releve", "Relever un prix toutes les", "Un hôtel et une nuit pris au hasard"),
+                    "minutes_releve": every("minutes_releve", "Relever un prix toutes les", "Le couple nuit-hôtel le plus ancien"),
                     "minutes_prix_manquant": every("minutes_prix_manquant", "Chercher un prix manquant toutes les", "À 30 % près"),
                     "minutes_adultes": every("minutes_adultes", "Relever une nuit pour 1 à 4 adultes toutes les",
                                              "Chez tous les hôtels, le mien compris"),
@@ -340,6 +337,8 @@ class OtherSettingsView:
             ui.label("Calcul de mes prix").classes("font-semibold")
             with ui.element("div").classes(GRID.replace("sm:grid-cols-2", "sm:grid-cols-3")):
                 self.fields |= {
+                    "jours_vente": _styled(ui.number("Nuits à vendre", value=current.jours_vente, step=10, suffix="nuits"),
+                                           "Prix calculé et envoyé, à partir de ce soir"),
                     "minutes_calcul": every("minutes_calcul", "Calculer et envoyer à WuBook toutes les"),
                     "prix_min": price("prix_min", "Prix minimum"),
                     "prix_max": price("prix_max", "Prix maximum"),
@@ -356,7 +355,7 @@ class OtherSettingsView:
         minutes_adults = self.fields["minutes_adultes"].value
         self.rereading.text = (
             f"Avec {plural(self.hotels, 'hôtel suivi', 'hôtels suivis')}, un même prix est relevé "
-            f"{settings.rereading(self.hotels, nights, minutes)} en moyenne."
+            f"{settings.rereading(self.hotels, nights, minutes)}."
         ) if self.hotels and nights and minutes else ""
         self.rereading_adults.text = (
             f"Pour 1 à 4 adultes, chaque nuit est relevée {settings.rereading(1, nights, minutes_adults)}."
@@ -365,7 +364,7 @@ class OtherSettingsView:
     async def save(self):
         if not await _save(self.button, self.fields, settings.save_settings):
             return
-        stopped = (await run.io_bound(data.current_status, self.sheet_key))[0] == "error"
+        stopped = (await run.io_bound(data.current_status))[0] == "error"
         ui.notify("Paramètres enregistrés. " + ("L'automate les appliquera quand il refonctionnera." if stopped
                                                 else "L'automate les applique dans la minute."),
                   type="warning" if stopped else "positive", multi_line=True)

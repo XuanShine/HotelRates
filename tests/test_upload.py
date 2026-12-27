@@ -11,17 +11,17 @@ sys.path[:0] = [str(Path(__file__).resolve().parents[1] / "src"), str(Path(__fil
 
 from fakes import FakeWubook, captured_logs, data_folder, night
 from hotelrates import internetPrice, wubook_api
-from hotelrates.internetPrice import upload_prices_df
+from hotelrates.internetPrice import send_prices
 from hotelrates.ui import settings
 
-ROOM = wubook_api.room_to_code["2C"]
+ROOM = wubook_api.SOLD_ROOM
 
 
-def feuille2(prices):
-    """Feuille2 from {days from today: price}."""
+def prices_of(prices):
+    """Series from {days from today: price}."""
     today = pd.Timestamp.now().normalize()
     index = [today + pd.Timedelta(days=offset) for offset in prices]
-    return pd.DataFrame({"2C": prices.values(), "2B": 999}, index=index)
+    return pd.Series(list(prices.values()), index=index, dtype=float)
 
 
 class UploadTests(unittest.TestCase):
@@ -33,27 +33,26 @@ class UploadTests(unittest.TestCase):
         return {day: price for (room, day), price in self.wubook.prices.items()}
 
     def test_each_price_stays_on_its_night(self):
-        # Yesterday is over, night 2 is missing and night 3 has no price.
-        upload_prices_df(feuille2({-1: 70, 0: 80, 1: 81, 3: np.nan, 4: 84.126}))
+        send_prices(prices_of({-1: 70, 0: 80, 1: 81, 3: np.nan, 4: 84.126}))
         self.assertEqual(self.in_wubook(), {night(0): 80, night(1): 81, night(4): 84.13})
         self.assertEqual({room for room, _ in self.wubook.prices}, {ROOM})
 
     def test_prices_are_kept_within_the_limits(self):
-        with captured_logs() as logs:
-            upload_prices_df(feuille2({0: 3245, 1: 12, 2: 80}))
+        with data_folder(), captured_logs() as logs:
+            send_prices(prices_of({0: 3245, 1: 12, 2: 80}))
         self.assertEqual(self.in_wubook(), {night(0): 600, night(1): 45, night(2): 80})
         self.assertTrue(any("maximum (600 €)" in line and night(0) in line for line in logs))
 
     def test_only_changes_are_sent(self):
         year = {offset: 80 + offset % 7 for offset in range(330)}
-        upload_prices_df(feuille2(year))
+        send_prices(prices_of(year))
         self.assertEqual([len(prices) for _, _, prices in self.wubook.updates], [330])
 
         self.wubook.updates.clear()
-        upload_prices_df(feuille2(year))
+        send_prices(prices_of(year))
         self.assertEqual(self.wubook.updates, [])
 
-        upload_prices_df(feuille2(year | {10: 99, 12: 98, 200: 97}))
+        send_prices(prices_of(year | {10: 99, 12: 98, 200: 97}))
         self.assertEqual(self.wubook.updates, [
             (ROOM, night(10), [99, year[11], 98]),
             (ROOM, night(200), [97]),
@@ -62,7 +61,7 @@ class UploadTests(unittest.TestCase):
     def test_refusals_are_errors(self):
         self.wubook.refusals = {"update_plan_prices": [-10, "Too many requests"]}
         with self.assertRaisesRegex(wubook_api.WubookError, "Too many requests") as err:
-            upload_prices_df(feuille2({0: 80}))
+            send_prices(prices_of({0: 80}))
         self.assertEqual((err.exception.code, err.exception.reason), (-10, "Too many requests"))
         self.assertEqual(self.in_wubook(), {})
 
@@ -74,13 +73,13 @@ class UploadTests(unittest.TestCase):
         ):
             with patch.object(wubook_api, "token", token):
                 with self.assertRaisesRegex(wubook_api.WubookError, message) as err:
-                    upload_prices_df(feuille2({0: 80}))
+                    send_prices(prices_of({0: 80}))
                 self.assertEqual((err.exception.code, err.exception.reason), (code, reason))
         self.assertEqual(self.in_wubook(), {})
 
     def test_room_sync_choice_does_not_change_uploaded_prices(self):
         with data_folder():
-            upload_prices_df(feuille2({0: 80, 1: 95}))
+            send_prices(prices_of({0: 80, 1: 95}))
             without_choice = list(self.wubook.updates)
 
             self.wubook.prices.clear()
@@ -90,22 +89,20 @@ class UploadTests(unittest.TestCase):
             settings.save_room_adults(405127, 3)
             settings.save_room_adults(469743, 4)
 
-            upload_prices_df(feuille2({0: 80, 1: 95}))
+            send_prices(prices_of({0: 80, 1: 95}))
             self.assertEqual(self.wubook.updates, without_choice)
 
     def test_everything_is_sent_when_current_prices_are_unknown(self):
-        upload_prices_df(feuille2({0: 80, 1: 81}))
+        send_prices(prices_of({0: 80, 1: 81}))
         self.wubook.updates.clear()
         self.wubook.refusals = {"fetch_plan_prices": [-21, "nope"]}
-        upload_prices_df(feuille2({0: 80, 1: 81}))
+        send_prices(prices_of({0: 80, 1: 81}))
         self.assertEqual(self.wubook.updates, [(ROOM, night(0), [80, 81])])
 
-    def test_an_empty_sheet_sends_nothing(self):
+    def test_an_empty_series_sends_nothing(self):
         for prices in ({}, {-1: 80}, {0: np.nan}):
             with self.assertRaises(ValueError):
-                upload_prices_df(feuille2(prices))
-        with self.assertRaises(ValueError):
-            upload_prices_df(feuille2({0: 80}).rename(columns={"2C": "autre"}))
+                send_prices(prices_of(prices))
         self.assertEqual(self.wubook.updates, [])
 
 
@@ -130,10 +127,10 @@ class ReadMyPricesTests(unittest.TestCase):
         d0, d1, d2 = (today + pd.Timedelta(days=n) for n in range(3))
         self.wubook.prices = {
             ("329039", night(0)): 95.0,
-            ("469743", night(0)): 82.0,  # cheaper for 2 adults
-            ("329039", night(1)): 0.0,   # ignored
+            ("469743", night(0)): 82.0,
+            ("329039", night(1)): 0.0,
             ("469743", night(1)): 90.0,
-            ("329039", night(2)): 0.0,   # both 0 -> night omitted
+            ("329039", night(2)): 0.0,
             ("469743", night(2)): 0.0,
             ("405127", night(0)): 65.5,
         }

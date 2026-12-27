@@ -19,7 +19,7 @@ from . import analysis_page, auth, automation_page, dashboard_page, events_page,
 
 def main():
     logger.remove()
-    logger.add(sys.stdout, diagnose=False)  # sinon une erreur Google affiche la clé dans les logs
+    logger.add(sys.stdout, diagnose=False)  # sinon une erreur WuBook affiche le jeton dans les logs
     # L'interface peut démarrer avant l'automate : sans cette migration, lire une base sans colonne ville afficherait first_hotels().
     fill_database()
     theme.setup()

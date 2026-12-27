@@ -44,6 +44,7 @@ room_to_code = {"sstd": "405127",
                 "fblc": "469743",
                 "ktch": "469744"
                }
+SOLD_ROOM = room_to_code["2C"]  # seule chambre dont les prix sont envoyés
 
 
 url = "https://wired.wubook.net/xrws/"

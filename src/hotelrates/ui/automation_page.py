@@ -10,29 +10,26 @@ from .formats import ago
 JOBS = (
     ("yield_revenue", "Calculer les prix et les envoyer à WuBook", "toutes les {minutes_calcul} minutes"),
     ("read_my_prices", "Lire mes prix dans WuBook", "toutes les {minutes_calcul} minutes"),
-    ("update_random_price", "Relever un prix au hasard sur les {jours_suivis} prochaines nuits", "toutes les {minutes_releve} minutes"),
-    ("fill_one_missing_price_random", "Relever un prix manquant", "toutes les {minutes_prix_manquant} minutes environ"),
+    ("update_oldest_price", "Relever le prix le plus ancien des {jours_suivis} prochaines nuits", "toutes les {minutes_releve} minutes"),
+    ("fill_missing_price", "Relever un prix manquant", "toutes les {minutes_prix_manquant} minutes environ"),
     ("update_prices_by_adults", "Relever une nuit pour 1 à 4 adultes", "toutes les {minutes_adultes} minutes"),
     ("find_price_today", "Relever tous les prix de ce soir", "chaque jour à {heure_ce_soir}"),
-    ("cleanup", "Retirer du Sheet les nuits passées", "chaque jour à 00:05"),
     ("UPDATE_GO", "Mise à jour demandée avec le bouton", "sur demande"),
 )
 TITLES = {name: title.partition(" sur les ")[0] for name, title, _ in JOBS} | {
-    "start_history": "Copier les prix du Sheet dans l'historique",
-    "watch_config": "Lire la demande de mise à jour",
+    "watch_requests": "Lire la demande de mise à jour",
     "watch_settings": "Appliquer les paramètres",
 }
 JOURNAL_LINES = 200
 
 
 def page():
-    with theme.frame("/automate") as (_, sheet_key):
-        AutomationView(sheet_key)
+    with theme.frame("/automate"):
+        AutomationView()
 
 
 class AutomationView:
-    def __init__(self, sheet_key):
-        self.sheet_key = sheet_key
+    def __init__(self):
         self.entries = None
         ui.label("Automate").classes("text-xl font-semibold")
         self.status = ui.column().classes("w-full")
@@ -57,7 +54,7 @@ class AutomationView:
         self.entries = entries
         self.status.clear()
         with self.status:
-            level, title, detail = data.automation_status(entries, data.last_sheet(self.sheet_key))
+            level, title, detail = data.automation_status(entries)
             theme.notice(level, title, detail)
         self.show_jobs()
         self.show_journal()

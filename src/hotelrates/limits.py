@@ -28,3 +28,10 @@ def outliers(prices):
     median = values.median(axis=1).where(values.notna().sum(axis=1) >= 3)
     ratio = values.div(median, axis=0)
     return out_of_bounds | (ratio > OUTLIER_RATIO) | (ratio < 1 / OUTLIER_RATIO)
+
+
+def describe_dates(dates, limit=5):
+    """Liste courte pour les logs : « 12/05/2027, 13/05/2027 (+3) »."""
+    dates = list(dates)
+    more = f" (+{len(dates) - limit})" if len(dates) > limit else ""
+    return ", ".join(f"{day:%d/%m/%Y}" for day in dates[:limit]) + more

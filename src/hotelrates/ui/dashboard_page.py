@@ -57,15 +57,15 @@ MAJ_CELL = """
 
 
 def page():
-    with theme.frame("/", wide=True) as (name, sheet_key):
-        DashboardView(name, sheet_key)
+    with theme.frame("/", wide=True):
+        DashboardView()
 
 
 class DashboardView:
-    def __init__(self, name, sheet_key):
-        self.name, self.sheet_key = name, sheet_key
-        self.sheet = None
-        self.sheet_error = None
+    def __init__(self):
+        self.name = my_hotel().name
+        self.snapshot = None
+        self.snapshot_error = None
         self.history_error = None
         self.public_readings = pd.DataFrame()
         self.my_readings = pd.DataFrame()
@@ -157,11 +157,11 @@ class DashboardView:
         self.hotels = await run.io_bound(read_hotels)
         self.rooms = await run.io_bound(read_rooms)
 
-        self.sheet_error = None
+        self.snapshot_error = None
         try:
-            self.sheet = await run.io_bound(data.read_sheet, self.sheet_key)
+            self.snapshot = await run.io_bound(data.read_snapshot)
         except Exception as error:
-            self.sheet_error = error
+            self.snapshot_error = error
 
         await self._load_history()
 
@@ -213,7 +213,7 @@ class DashboardView:
         public_by_key = {(row["nuit"], row["hotel"]): row for row in public_cmp.to_dict("records")}
         mine_short = my_hotel().short
         my_by_night = {row["nuit"]: row for row in my_cmp.to_dict("records") if row["hotel"] == mine_short}
-        calculated = data.calculated_prices(self.sheet, adults, self.public_readings) if self.sheet is not None else {}
+        calculated = data.calculated_prices(self.snapshot, adults, self.public_readings) if self.snapshot is not None else {}
 
         shown_hotels = [hotel for hotel in self.hotels if hotel.concurrent]
         if self.hotels_filter.value == "all":
@@ -236,18 +236,18 @@ class DashboardView:
         ]
 
         rows = []
-        sheet_nights = self.sheet.nights if self.sheet is not None else None
+        snapshot_nights = self.snapshot.nights if self.snapshot is not None else None
         for night in pd.date_range(self.today, periods=self.days):
-            sheet_row = sheet_nights.loc[night] if sheet_nights is not None and night in sheet_nights.index else None
+            snapshot_row = snapshot_nights.loc[night] if snapshot_nights is not None and night in snapshot_nights.index else None
             row = {
                 "night": f"{night:%Y-%m-%d}",
                 "night_text": short_day(night, year=False),
                 "weekend": night.weekday() in (4, 5),
-                "event": "" if sheet_row is None else sheet_row["event"],
-                "occupancy": _occupancy_cell(sheet_row),
+                "event": "" if snapshot_row is None else snapshot_row["event"],
+                "occupancy": _occupancy_cell(snapshot_row),
                 "current": _my_price_cell(my_by_night.get(night)),
                 "calculated": _calculated_cell(calculated, night),
-                "maj": _maj_cell(sheet_row),
+                "maj": _maj_cell(snapshot_row),
             }
             for hotel in shown_hotels:
                 reading = public_by_key.get((night, hotel.short))
@@ -261,13 +261,13 @@ class DashboardView:
 
     def _show_messages(self):
         self.messages.clear()
-        self.messages.visible = bool(self.sheet_error or self.history_error)
+        self.messages.visible = bool(self.snapshot_error or self.history_error)
         with self.messages:
-            if self.sheet_error is not None:
+            if self.snapshot_error is not None:
                 theme.notice(
                     "error",
-                    "Google Sheet illisible",
-                    f"{data.explain(self.sheet_error)}. Nouvel essai dans une minute.",
+                    "Base de données illisible",
+                    f"{data.explain(self.snapshot_error)}. Nouvel essai dans une minute.",
                 )
             if self.history_error is not None:
                 theme.notice("error", "Historique illisible", data.explain(self.history_error))
@@ -294,10 +294,10 @@ def _delta(change):
     }
 
 
-def _occupancy_cell(sheet_row):
-    if sheet_row is None or pd.isna(sheet_row["occupancy"]):
+def _occupancy_cell(snapshot_row):
+    if snapshot_row is None or pd.isna(snapshot_row["occupancy"]):
         return {"text": MISSING, "sub": ""}
-    return {"text": percent(sheet_row["occupancy"]), "sub": plural(sheet_row["free"], "libre")}
+    return {"text": percent(snapshot_row["occupancy"]), "sub": plural(snapshot_row["free"], "libre")}
 
 
 def _my_price_cell(reading):
@@ -322,10 +322,10 @@ def _calculated_cell(calculated, night):
     return {"text": euros(value, 2), "tip": ""}
 
 
-def _maj_cell(sheet_row):
-    if sheet_row is None:
+def _maj_cell(snapshot_row):
+    if snapshot_row is None:
         return {"text": MISSING, "set": False, "editable": False}
-    rule = sheet_row["rule"]
+    rule = snapshot_row["rule"]
     return {"text": data.rule_label(rule), "set": bool(rule), "editable": True}
 
 

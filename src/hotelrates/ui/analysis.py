@@ -21,9 +21,9 @@ NIGHT_COLUMNS = [
 HOTEL_COLUMNS = ["hotel", "price", "diff", "cheaper", "compared", "change", "no_offer", "read", "used"]
 
 
-def night_table(sheet, readings, mine, since):
-    """Tableau d'analyse, une ligne par nuit de `sheet.nights`."""
-    nights = sheet.nights
+def night_table(snapshot, readings, mine, since):
+    """Tableau d'analyse, une ligne par nuit de `snapshot.nights`."""
+    nights = snapshot.nights
     if nights.empty:
         return pd.DataFrame(columns=NIGHT_COLUMNS)
 
@@ -31,22 +31,22 @@ def night_table(sheet, readings, mine, since):
     table = nights[["price", "median", "gap", "occupancy", "target", "free", "rooms", "event", "rule"]].copy()
     table["diff"] = (table["price"] / table["median"].where(table["median"] > 0) - 1) * 100
 
-    valid_comp = sheet.competitors[sheet.used].mask(sheet.ignored).reindex(index)
+    valid_comp = snapshot.competitors[snapshot.used].mask(snapshot.ignored).reindex(index)
     priced = valid_comp.notna().sum(axis=1)
     table["priced"] = priced.astype(int)
     cheaper_than_me = valid_comp.lt(table["price"], axis=0).sum(axis=1)
     table["rank"] = (1 + cheaper_than_me).where(table["price"].notna() & (priced > 0))
 
-    comp_readings = _filter_readings(readings, index, sheet.used)
+    comp_readings = _filter_readings(readings, index, snapshot.used)
     cmp = data.compare(comp_readings, since=since)
     if cmp.empty:
         table["market_change"] = float("nan")
         table["no_offer"] = 0
         table["read"] = 0
     else:
-        now_df = cmp.pivot(index="nuit", columns="hotel", values="prix").reindex(index=index, columns=sheet.used).astype(float)
-        before_df = cmp.pivot(index="nuit", columns="hotel", values="before").reindex(index=index, columns=sheet.used).astype(float)
-        ignored_now = sheet.ignored.reindex(index=index, columns=sheet.used, fill_value=False)
+        now_df = cmp.pivot(index="nuit", columns="hotel", values="prix").reindex(index=index, columns=snapshot.used).astype(float)
+        before_df = cmp.pivot(index="nuit", columns="hotel", values="before").reindex(index=index, columns=snapshot.used).astype(float)
+        ignored_now = snapshot.ignored.reindex(index=index, columns=snapshot.used, fill_value=False)
         ignored_before = outliers(before_df)
         valid = now_df.notna() & before_df.notna() & ~ignored_now & ~ignored_before
         cur_med = now_df.where(valid).median(axis=1)
@@ -159,23 +159,23 @@ def weekdays(table):
     return both.groupby(both.index.weekday)[["price", "median"]].mean().reindex(range(7))
 
 
-def hotels(sheet, readings, table, since):
+def hotels(snapshot, readings, table, since):
     """Une ligne par hôtel suivi (concurrents puis suivis), sur les nuits de `table`, aberrants exclus."""
-    ordered = list(sheet.used) + [hotel for hotel in sheet.competitors if hotel not in sheet.used]
+    ordered = list(snapshot.used) + [hotel for hotel in snapshot.competitors if hotel not in snapshot.used]
     if not ordered:
         return pd.DataFrame(columns=HOTEL_COLUMNS)
 
     nights = table.index
     my_prices = table["price"]
     median = table["median"]
-    ignored_all = _ignored_for_hotels(sheet, ordered, nights, median)
+    ignored_all = _ignored_for_hotels(snapshot, ordered, nights, median)
 
     cmp = data.compare(_filter_readings(readings, nights, ordered), since=since)
-    ignored_before = _ignored_before(cmp, sheet.used, ordered, nights)
+    ignored_before = _ignored_before(cmp, snapshot.used, ordered, nights)
 
     rows = []
     for hotel in ordered:
-        comp_prices = sheet.competitors[hotel].reindex(nights).mask(ignored_all[hotel])
+        comp_prices = snapshot.competitors[hotel].reindex(nights).mask(ignored_all[hotel])
         pair = pd.DataFrame({"hotel": comp_prices, "mine": my_prices}).dropna()
         pair = pair[pair["mine"] > 0]
         compared = int(len(pair))
@@ -206,7 +206,7 @@ def hotels(sheet, readings, table, since):
             "change": change,
             "no_offer": no_offer,
             "read": read,
-            "used": hotel in sheet.used,
+            "used": hotel in snapshot.used,
         })
     return pd.DataFrame(rows, columns=HOTEL_COLUMNS)
 
@@ -225,15 +225,15 @@ def _filter_readings(readings, nights, hotels_list=None):
     return sub
 
 
-def _ignored_for_hotels(sheet, ordered, nights, median):
-    """Masque des prix aberrants pour chaque hôtel suivi (sheet.ignored pour les concurrents)."""
+def _ignored_for_hotels(snapshot, ordered, nights, median):
+    """Masque des prix aberrants pour chaque hôtel suivi (snapshot.ignored pour les concurrents)."""
     result = pd.DataFrame(False, index=nights, columns=ordered)
-    if sheet.used:
-        result[sheet.used] = sheet.ignored.reindex(index=nights, columns=sheet.used, fill_value=False)
+    if snapshot.used:
+        result[snapshot.used] = snapshot.ignored.reindex(index=nights, columns=snapshot.used, fill_value=False)
     for hotel in ordered:
-        if hotel in sheet.used:
+        if hotel in snapshot.used:
             continue
-        values = sheet.competitors[hotel].reindex(nights).astype(float)
+        values = snapshot.competitors[hotel].reindex(nights).astype(float)
         ratio = values / median.where(median > 0)
         result[hotel] = (
             (values <= 0)

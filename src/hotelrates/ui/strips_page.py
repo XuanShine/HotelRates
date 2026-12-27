@@ -3,7 +3,7 @@ import pandas as pd
 from nicegui import app, run, ui
 
 from .. import history
-from ..database import read_hotels, read_rooms, read_settings
+from ..database import my_hotel, read_hotels, read_rooms, read_settings
 from ..models import ADULTS
 from . import data, strips, theme
 from .formats import MISSING, euros, full_day, number, percent, plural, short_day
@@ -128,15 +128,15 @@ CSS = """
 
 
 def page():
-    with theme.frame("/dashboard-3", wide=True) as (name, sheet_key):
-        StripsView(name, sheet_key)
+    with theme.frame("/dashboard-3", wide=True):
+        StripsView()
 
 
 class StripsView:
-    def __init__(self, name, sheet_key):
-        self.name, self.sheet_key = name, sheet_key
-        self.sheet = None
-        self.sheet_error = None
+    def __init__(self):
+        self.name = my_hotel().name
+        self.snapshot = None
+        self.snapshot_error = None
         self.history_error = None
         self.public_readings = pd.DataFrame()
         self.my_readings = pd.DataFrame()
@@ -258,11 +258,11 @@ class StripsView:
         self.today = pd.Timestamp.now().normalize()
         self.hotels = await run.io_bound(read_hotels)
         self.rooms = await run.io_bound(read_rooms)
-        self.sheet_error = None
+        self.snapshot_error = None
         try:
-            self.sheet = await run.io_bound(data.read_sheet, self.sheet_key)
+            self.snapshot = await run.io_bound(data.read_snapshot)
         except Exception as error:
-            self.sheet_error = error
+            self.snapshot_error = error
         if previous != self.today:
             nights = self.shown_nights()
             if self.selected not in nights:
@@ -356,14 +356,14 @@ class StripsView:
         if self.selected not in nights:
             self.selected = nights[0] if nights else self.today
         rows = strips.night_rows(
-            self.sheet, nights, shown_hotels, adults,
+            self.snapshot, nights, shown_hotels, adults,
             self.public_readings, self.my_readings, self.sent_readings, cutoff, has_room,
         )
         self.rows = rows
         axis_spec = strips.axis(rows)
         key = (
             adults, self.nights.value, self.since.value, self.hotels_filter.value, current_highlight,
-            bool(self.sheet_error), bool(self.history_error), bool(self.detail_error),
+            bool(self.snapshot_error), bool(self.history_error), bool(self.detail_error),
             repr(rows),
         )
         if key == self._shown_key:
@@ -481,7 +481,7 @@ class StripsView:
                 ui.label(f"Occupation {MISSING}").classes("muted")
             else:
                 ui.label(f"Occupation {percent(row['occupancy'])} · objectif {percent(row['target'])}")
-            ui.label(data.rule_label(row["rule"]) if self.sheet is not None else "Règle inconnue")
+            ui.label(data.rule_label(row["rule"]) if self.snapshot is not None else "Règle inconnue")
             with ui.element("div").classes("strip-figures"):
                 mine = row["mine"]
                 _figure("Mon prix", MISSING if mine is None else euros(mine["price"], 2), "" if mine is None else mine["origin"])
@@ -501,7 +501,7 @@ class StripsView:
             self._detail_table(detail, adults)
             note = "" if adults == 2 else "prix pour 2 adultes"
             rule = ui.button("Règle et évolution", on_click=lambda: self.open_night(night, note)).props("unelevated no-caps")
-            if self.sheet is None:
+            if self.snapshot is None:
                 rule.disable()
             with ui.element("div").classes("strip-nav"):
                 ui.button("Nuit précédente", icon="chevron_left", on_click=self._previous).props("outline no-caps")
@@ -595,13 +595,13 @@ class StripsView:
 
     def _show_messages(self):
         self.messages.clear()
-        self.messages.visible = bool(self.sheet_error or self.history_error or self.detail_error)
+        self.messages.visible = bool(self.snapshot_error or self.history_error or self.detail_error)
         with self.messages:
-            if self.sheet_error is not None:
+            if self.snapshot_error is not None:
                 theme.notice(
                     "error",
-                    "Google Sheet illisible",
-                    f"{data.explain(self.sheet_error)}. Nouvel essai dans une minute.",
+                    "Base de données illisible",
+                    f"{data.explain(self.snapshot_error)}. Nouvel essai dans une minute.",
                 )
             if self.history_error is not None:
                 theme.notice("error", "Historique illisible", data.explain(self.history_error))

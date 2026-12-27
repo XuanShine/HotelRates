@@ -8,6 +8,7 @@ from datetime import date, datetime
 from pathlib import Path
 from unittest.mock import patch
 
+import pandas as pd
 from sqlalchemy.exc import IntegrityError
 from sqlmodel import select
 
@@ -15,7 +16,8 @@ sys.path[:0] = [str(Path(__file__).resolve().parents[1] / "src"), str(Path(__fil
 
 from fakes import data_folder
 from hotelrates import database, history
-from hotelrates.events import public_holidays
+from hotelrates.events import night_labels, public_holidays
+from hotelrates.models import Evenement as EventModel
 from hotelrates.first_events import first_events
 from hotelrates.models import Evenement
 
@@ -202,6 +204,19 @@ class EventsTests(unittest.TestCase):
         ):
             with self.assertRaises(IntegrityError, msg=wrong), database.open_session() as session:
                 session.add(Evenement(**wrong))
+
+    def test_night_labels_put_the_note_first_and_skip_vacations_and_repeats(self):
+        events = [
+            Evenement(nom="MIPIM", type="evenement", premiere_nuit="2027-03-15", derniere_nuit="2027-03-18", importance=3),
+            Evenement(nom="Fête", type="ferie", premiere_nuit="2027-03-16", derniere_nuit="2027-03-16", importance=1),
+            Evenement(nom="Vacances d'hiver", type="vacances", premiere_nuit="2027-03-15", derniere_nuit="2027-03-18", importance=2),
+        ]
+        labels = night_labels(
+            [pd.Timestamp("2027-03-16")],
+            events,
+            {"2027-03-16": "mipim"},
+        )
+        self.assertEqual(labels[pd.Timestamp("2027-03-16")], "mipim · Fête")
 
 
 if __name__ == "__main__":

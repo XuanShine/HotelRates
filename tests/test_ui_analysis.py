@@ -12,13 +12,12 @@ import pandas as pd
 ROOT = Path(__file__).resolve().parents[1]
 sys.path[:0] = [str(ROOT / "src"), str(Path(__file__).parent)]
 
-from fakes import COMPETITORS, FakeWorksheet, data_folder, night, use_worksheets  # before nicegui: it sets its folder
+from fakes import COMPETITORS, data_folder, fill_readings, night, seed_nights  # before nicegui: it sets its folder
 
 from nicegui import ui
 from nicegui.testing.user_simulation import user_simulation
 
-from hotelrates import history
-from hotelrates.adapters import sheets
+from hotelrates import database, history
 from hotelrates.ui import analysis, analysis_page, data, theme
 from hotelrates.ui.formats import NBSP
 
@@ -145,34 +144,32 @@ class AnalysisCalcTests(unittest.TestCase):
         self.assertTrue(wd.loc[2:, "price"].isna().all())
 
     def test_hotels_and_night_table_with_outliers_and_history(self):
-        feuille1 = FakeWorksheet("Feuille1", [
-            HEADER,
-            [night(0), "", "", 32, 10, 90, "", 80, 90, 100, 110, 4545, 120, 130, 75],
-            [night(1), "", "non", 32, 16, 100, "", 90, 95, 100, 105, 110, 115, 120, 80],
-        ])
+        with patch.object(history, "_now", return_value=f"{TODAY:%Y-%m-%d} 08:00:00"):  # before the 09:00 readings
+            seed_nights(2, free=10, price=90)
+        database.save_choices([day(1)], maj="non")
         with patch.object(history, "_now", return_value=f"{TODAY - pd.Timedelta(days=5):%Y-%m-%d} 09:00:00"):
             history.save_competitor_price(iso(0), "LaPoste", 70, "xotelo")
             history.save_competitor_price(iso(1), "LaPoste", 90, "xotelo")
             history.save_competitor_price(iso(0), "Casabella", 80, "xotelo")
             history.save_competitor_price(iso(0), "EspritDAzur", 70, "xotelo")
-            history.save_my_prices(pd.DataFrame({"Aroma": [85], "Libre": [10], "Dispo": [32]}, index=[day(0)]))
+            history.save_my_nights(pd.DataFrame({"prix": [85], "libre": [10], "dispo": [32]}, index=[day(0)]))
         with patch.object(history, "_now", return_value=f"{TODAY:%Y-%m-%d} 09:00:00"):
+            history.save_competitor_price(iso(0), COMPETITORS[4], 4545, "xotelo")  # outlier
             history.save_competitor_price(iso(0), "LaPoste", 84, "xotelo")   # +20%
             history.save_competitor_price(iso(1), "LaPoste", 90, "xotelo")   # 0%
             history.save_competitor_price(iso(0), "Casabella", None, "xotelo")  # no offer
             history.save_competitor_price(iso(0), "EspritDAzur", 77, "xotelo")  # +10%, non-competitor
-            history.save_my_prices(pd.DataFrame({"Aroma": [90], "Libre": [10], "Dispo": [32]}, index=[day(0)]))
+            history.save_my_nights(pd.DataFrame({"prix": [90], "libre": [10], "dispo": [32]}, index=[day(0)]))
 
-        with use_worksheets(feuille1):
-            sheet = data.Sheet(sheets.load_df("key"), history.latest_prices(day(0), adults=2))
+        snapshot = data.read_snapshot(fresh=True)
         readings = history.public_prices(day(0), day(1), adults=2)
         mine = history.my_prices(day(0), day(1))
         cutoff = TODAY - pd.Timedelta(days=7)
 
         with warnings.catch_warnings(record=True) as caught:
             warnings.simplefilter("always")
-            table = analysis.night_table(sheet, readings, mine, cutoff)
-            hotels_df = analysis.hotels(sheet, readings, table, cutoff)
+            table = analysis.night_table(snapshot, readings, mine, cutoff)
+            hotels_df = analysis.hotels(snapshot, readings, table, cutoff)
         self.assertEqual([w for w in caught if issubclass(w.category, RuntimeWarning)], [])
 
         # Competitors come first, followed non-competitor (EspritDAzur) last.
@@ -183,15 +180,15 @@ class AnalysisCalcTests(unittest.TestCase):
         # Outlier 4545 for COMPETITORS[4] on day(0) is excluded, only day(1)=110 remains.
         absurd = COMPETITORS[4]
         self.assertEqual(by_hotel.loc[absurd, "compared"], 1)
-        self.assertEqual(by_hotel.loc[absurd, "price"], 110.0)
+        self.assertEqual(by_hotel.loc[absurd, "price"], 100.0)
         # LaPoste: day(0) 84 vs 90 (cheaper), day(1) 90 vs 100 (cheaper), change median of (+20%, 0%) = +10%.
-        self.assertEqual((by_hotel.loc["LaPoste", "cheaper"], by_hotel.loc["LaPoste", "compared"]), (2, 2))
+        self.assertEqual((by_hotel.loc["LaPoste", "cheaper"], by_hotel.loc["LaPoste", "compared"]), (1, 2))
         self.assertAlmostEqual(by_hotel.loc["LaPoste", "change"], 10.0)
         # Casabella: day(0) no offer.
-        self.assertEqual((by_hotel.loc["Casabella", "no_offer"], by_hotel.loc["Casabella", "read"]), (1, 1))
+        self.assertEqual((by_hotel.loc["Casabella", "no_offer"], by_hotel.loc["Casabella", "read"]), (1, 2))
         # EspritDAzur: +10% change, cheaper both nights.
         self.assertAlmostEqual(by_hotel.loc["EspritDAzur", "change"], 10.0)
-        self.assertEqual(by_hotel.loc["EspritDAzur", "cheaper"], 2)
+        self.assertEqual(by_hotel.loc["EspritDAzur", "cheaper"], 1)
 
 
 class AnalysisPageTests(unittest.IsolatedAsyncioTestCase):
@@ -200,21 +197,13 @@ class AnalysisPageTests(unittest.IsolatedAsyncioTestCase):
         self.enterContext(patch.dict(os.environ, UI_PASSWORD=PASSWORD, PYTEST_CURRENT_TEST=self.id()))
         # Night 0: high occupancy (2 free -> ~94% vs target 95%? Use day 10 with 2 free = 94% vs lower target -> big positive gap, low price -> "Monter ?")
         # Night 1: rule "non" so calculated price is "gardé" when advised.
-        rows = [HEADER]
-        for n in range(35):
-            if n == 5:
-                # Advance occupancy (~94% at J-5) & cheap price (70 vs 100 median -> -30%): "Monter ?", calculated price shown.
-                rows.append([night(n), "Salon", "", 32, 2, 70, "", 90, 95, 100, 100, 105, 110, 115, 85])
-            elif n == 6:
-                # Same but rule "non" -> "Monter ?", calculated price is "gardé".
-                rows.append([night(n), "", "non", 32, 2, 70, "", 90, 95, 100, 100, 105, 110, 115, 85])
-            else:
-                rows.append([night(n), "", "", 32, 16, 95, "", 85, 90, 95, 95, 100, 105, 110, 88])
-        self.feuille1 = FakeWorksheet("Feuille1", rows)
-        self.config = FakeWorksheet("config", [["config", "Nom", "value"], ["update_go", "Exécuter", False]])
-        self.enterContext(use_worksheets(self.feuille1, self.config))
-        data._sheets.clear()
-        theme.Automation.requests.clear()
+        nights = seed_nights(35, free=16, price=95)
+        database.save_choices([nights[5]], note="Salon")
+        database.save_choices([nights[6]], maj="non")
+        fill_readings([nights[5], nights[6]], COMPETITORS, [90, 95, 100, 100, 105, 110, 115])
+        history.save_my_nights(pd.DataFrame({"prix": 70, "libre": 2, "dispo": 32}, index=[nights[5], nights[6]]))
+        data._snapshot = (0, None)
+        theme.Automation.requests = None
 
     @asynccontextmanager
     async def user(self):

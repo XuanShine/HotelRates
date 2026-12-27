@@ -21,7 +21,7 @@ class PrixHotel(SQLModel, table=True):
     nuit: str = Field(primary_key=True)  # 2027-05-12
     hotel: str = Field(primary_key=True)  # Hotel.short
     prix: float | None = None  # euros, TVA comprise, sans la taxe de séjour. Vide : aucune offre à ce relevé, hôtel complet ou fermé
-    source: str  # wubook, wubook-lu, direct, xotelo, agoda, trip, ou sheet (repris du Google Sheet)
+    source: str  # wubook, wubook-lu, direct, xotelo, agoda, trip, ou sheet (repris de l'ancien Google Sheet)
     adulte: int = Field(primary_key=True)
 
 
@@ -35,8 +35,31 @@ class EtatNuit(SQLModel, table=True):
     hotel: str = Field(primary_key=True)  # Hotel.short
     libre: int | None = None  # chambres libres
     dispo: int | None = None  # chambres en tout
-    maj: str | None = None  # colonne maj du Sheet
-    evenement: str | None = None  # colonne Evenement du Sheet
+    maj: str | None = None  # règle de prix utilisée ce jour-là
+    evenement: str | None = None  # libellé affiché ce jour-là
+
+
+class ChoixNuit(SQLModel, table=True):
+    """Règle et note d'une nuit, choisies dans l'interface.
+
+    Table à part d'`EtatNuit` : l'automate réécrit `etatnuit` après son calcul et effacerait
+    un choix fait pendant ce temps.
+    """
+
+    __tablename__ = "choixnuit"
+
+    nuit: str = Field(primary_key=True)  # 2027-05-12
+    maj: str | None = None  # règle de prix
+    note: str | None = None  # texte libre
+    modifie_le: str  # 2026-12-26 15:30:00, heure de Paris
+
+
+class Demande(SQLModel, table=True):
+    """Une mise à jour demandée avec le bouton."""
+
+    __tablename__ = "demande"
+
+    demandee_le: str = Field(primary_key=True)  # 2026-12-26 15:30:00, heure de Paris
 
 
 class Hotel(SQLModel, table=True):
@@ -53,7 +76,7 @@ class Hotel(SQLModel, table=True):
     id: str = Field(primary_key=True)
     name: str
     ville: str | None = None  # avec le nom, sert à trouver l'hôtel sur Agoda et Trip.com. None : inconnue
-    short: str = Field(unique=True)  # colonne du Sheet, et nom de l'hôtel dans l'historique des prix
+    short: str = Field(unique=True)  # nom court, et nom de l'hôtel dans l'historique des prix
     id_tripadvisor: str = Field(unique=True)  # sert à relever les prix sur Xotelo
     url_expedia: str | None = None
     direct: str | None = None  # module de scraper/ qui lit le site de l'hôtel, par exemple « scrape_casabella »
@@ -74,14 +97,16 @@ class Settings(SQLModel, table=True):
     __table_args__ = (
         CheckConstraint("id = 1", name="une_seule_ligne"),
         CheckConstraint("jours_suivis > 0", name="jours_positifs"),
+        CheckConstraint("jours_vente > 0", name="jours_vente_positifs"),
         CheckConstraint("minutes_releve > 0 AND minutes_prix_manquant > 0 AND minutes_adultes > 0 AND minutes_calcul > 0", name="minutes_positives"),
         CheckConstraint("heure_ce_soir GLOB '[01][0-9]:[0-5][0-9]' OR heure_ce_soir GLOB '2[0-3]:[0-5][0-9]'", name="heure_valide"),
         CheckConstraint("prix_min > 0 AND prix_min < prix_max", name="prix_min_sous_prix_max"),
     )
 
     id: int = Field(default=1, primary_key=True)
-    jours_suivis: int = 90  # nuits à venir dont les prix sont relevés au hasard
-    minutes_releve: int = 10  # entre deux de ces relevés
+    jours_suivis: int = 90  # nuits à venir dont les prix sont relevés
+    jours_vente: int = 365  # nuits à venir dont le prix est calculé et envoyé
+    minutes_releve: int = 10  # entre deux relevés du prix le plus ancien
     minutes_prix_manquant: int = 10  # entre deux relevés d'un prix manquant, à 30 % près
     minutes_adultes: int = 30  # entre deux nuits relevées pour 1 à 4 adultes
     heure_ce_soir: str = "01:10"  # relevé de tous les prix de ce soir
@@ -127,6 +152,6 @@ class Evenement(SQLModel, table=True):
     derniere_nuit: str  # 2027-03-18
     importance: int = 2  # 1 faible, 2 moyenne, 3 forte : l'effet sur mon hôtel, pas la taille de l'événement
     confirme: bool = False  # faux : dates estimées d'après une autre année
-    regle: str | None = None  # règle de prix proposée, au format de la colonne maj : [250, 500]. Jamais appliquée seule
+    regle: str | None = None  # règle de prix proposée, au format de `maj` : [250, 500]. Jamais appliquée seule
     source: str | None = None  # page où vérifier les dates
     note: str | None = None

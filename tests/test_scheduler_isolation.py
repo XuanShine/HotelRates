@@ -13,13 +13,14 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "src"))
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
-import requests
+import pandas as pd
 import schedule
 from loguru import logger
 
-from fakes import COMPETITORS, FakeWorksheet, FakeWubook, captured_logs, data_folder, night, use_worksheets
-from hotelrates import history, scheduler, wubook_api
-from hotelrates.adapters import sheets
+from fakes import COMPETITORS, FakeWubook, captured_logs, change_settings, data_folder, fill_choices, fill_readings, night
+from hotelrates import database, history, price, scheduler, wubook_api
+from hotelrates.nights import calendar
+from hotelrates.wubook_api import SOLD_ROOM
 
 
 class SchedulerIsolationTests(unittest.TestCase):
@@ -73,72 +74,44 @@ scheduler.run_due_jobs()
         self.assertEqual(result.returncode, 1, result.stderr)
         self.assertIn("sleep... FAILED: stuck for 0.2 s", result.stdout)
 
-    def test_unreachable_sheet_skips_the_run(self):
-        error = requests.exceptions.ConnectTimeout("timed out")
-        with patch.object(sheets, "open_worksheet", side_effect=error):
-            with captured_logs() as logs:
-                scheduler.watch_config("key", {})
-        self.assertFalse([line for line in logs if line.startswith("ERROR")], logs)
-
-
-class Feuille2(FakeWorksheet):
-    """Follows Feuille1 through its formulas, like the real one."""
-
-    def __init__(self, feuille1):
-        self._feuille1 = feuille1
-        super().__init__("Feuille2", [])
-
-    @property
-    def grid(self):
-        prices = self._feuille1.column("Aroma").items()
-        return [["  ", "2C"]] + [[day, value] for day, value in prices]
-
-    @grid.setter
-    def grid(self, rows):
-        pass
-
 
 class YieldRevenueTests(unittest.TestCase):
     def setUp(self):
-        header = ["  ", "maj", "Dispo", "Libre", "Aroma", "ecart_TO", *COMPETITORS]
-        competitors = [60, 70, 80, 90, 100, 110, 120]
-        self.feuille1 = FakeWorksheet("Feuille1", [
-            header,
-            [night(100), "", 32, 1, 50, "", *competitors],
-            [night(101)],
-            [night(103), "non", 32, 1, 250, "", *competitors],
-            [night(104), "", 32, 1, 3245, "", *competitors[:4], 4545, *competitors[5:]],
-        ])
         self.wubook = FakeWubook(free_rooms=32)
         self.folder = self.enterContext(data_folder())
-        self.enterContext(use_worksheets(self.feuille1, Feuille2(self.feuille1)))
         self.enterContext(self.wubook)
+        database.fill_database()
+        change_settings(jours_vente=10)
+        nights = calendar(10)
+        fill_readings(nights, COMPETITORS, [60, 70, 80, 90, 100, 110, 120])
+        fill_choices([nights[3]], maj="non")
+        history.save_my_nights(pd.DataFrame(
+            {"prix": [250], "libre": [32], "dispo": [32], "maj": ["non"], "event": [""]},
+            index=[nights[3]],
+        ))
 
-    def test_prices_go_from_the_sheet_to_wubook(self):
+    def test_prices_go_from_the_database_to_wubook(self):
         with captured_logs() as logs:
-            scheduler.yield_revenue("key")
+            scheduler.yield_revenue()
         self.assertIn("INFO yield_revenue... DONE\n", logs)
-        expected = {night(100): 82.5, night(103): 250, night(104): 82.5}
-        self.assertEqual({day: value for (_, day), value in self.wubook.prices.items()}, expected)
-        self.assertEqual(self.feuille1.column("Aroma"), expected | {night(101): ""})
-        self.assertEqual(self.feuille1.column("Libre"), dict.fromkeys(expected, 32) | {night(101): 32})
-        sent = history.my_prices()
-        self.assertEqual(dict(zip(sent["nuit"].dt.strftime("%d/%m/%Y"), sent["prix"])), expected)
+        sent = {day: value for (_, day), value in self.wubook.prices.items()}
+        self.assertNotIn(night(3), sent)  # non is not sent
+        self.assertIn(night(0), sent)
+        self.assertFalse(history.my_prices().empty)
 
     def test_a_refusal_stops_the_cycle_and_is_logged(self):
         for method in ("fetch_rooms_values", "update_plan_prices"):
             self.wubook.refusals = {method: [-10, "Too many requests"]}
             with captured_logs() as logs:
-                scheduler.yield_revenue("key")
+                scheduler.yield_revenue()
             self.assertTrue([line for line in logs if line.startswith("ERROR") and "Too many" in line])
             self.assertNotIn("INFO yield_revenue... DONE\n", logs)
-        self.assertTrue(history.my_prices().empty)
 
     def test_logs_never_show_the_wubook_token(self):
         self.wubook.refusals = {"fetch_rooms_values": [-1, "Wrong login"]}
         with contextlib.redirect_stdout(io.StringIO()) as output:
             scheduler.setup_logging()
-            scheduler.yield_revenue("key")
+            scheduler.yield_revenue()
             logger.remove()
         logger.add(sys.stderr)
         journal = Path(self.folder, "automate.log").read_text(encoding="utf-8")
@@ -147,19 +120,99 @@ class YieldRevenueTests(unittest.TestCase):
             self.assertIn("Wrong login", text)
             self.assertNotIn(wubook_api.token, text)
 
-    def test_read_my_prices_failure_does_not_block_upload_or_update_go_reset(self):
-        cfg = FakeWorksheet("config", [["config", "Nom", "value"], ["update_go", "Exécuter", True]])
+    def test_read_my_prices_failure_does_not_block_upload_or_update_go_done(self):
+        database.ask_update()
         with (
-            use_worksheets(self.feuille1, Feuille2(self.feuille1), cfg),
             patch.object(scheduler.internetPrice, "read_my_prices", side_effect=wubook_api.WubookError("refus lecture", -10, "refus lecture")),
+            patch.object(scheduler.veille_competitive, "fetch_price", return_value=(80, "xotelo")),
             captured_logs() as logs,
         ):
-            scheduler.watch_config("key", {"calcul": True, "channelManager": True, "dispo": True})
-        expected = {night(100): 82.5, night(103): 250, night(104): 82.5}
-        self.assertEqual({day: value for (_, day), value in self.wubook.prices.items()}, expected)
-        self.assertIs(cfg.grid[1][2], False)
+            scheduler.watch_requests()
+        self.assertTrue(self.wubook.prices)
         self.assertIn("INFO UPDATE_GO... DONE\n", logs)
         self.assertTrue(any(line.startswith("ERROR read_my_prices... FAILED") for line in logs), logs)
+        self.assertFalse(database.take_requests())
+
+    def test_a_broken_choices_table_sends_nothing(self):
+        history.db_path().write_bytes(b"ceci n'est pas une base SQLite" * 100)
+        with captured_logs() as logs:
+            scheduler.yield_revenue()
+        self.assertEqual(self.wubook.updates, [])
+        self.assertTrue(any("FAILED" in line for line in logs), logs)
+
+    def test_a_choice_saved_during_the_computation_survives(self):
+        nights = calendar(10)
+        target = nights[1]
+        real = price.prix_concurrents
+
+        def during(releves, nuits, maintenant=None):
+            database.save_choices([target], maj="[95]", note="Festival")
+            return real(releves, nuits, maintenant)
+
+        with patch.object(scheduler.price, "prix_concurrents", side_effect=during), captured_logs():
+            scheduler.yield_revenue()
+        choice = database.read_choices()[target.strftime("%Y-%m-%d")]
+        self.assertEqual((choice.maj, choice.note), ("[95]", "Festival"))
+        self.wubook.prices.clear()
+        self.wubook.updates.clear()
+        with captured_logs():
+            scheduler.yield_revenue()
+        self.assertEqual(self.wubook.prices.get((SOLD_ROOM, night(1))), 95.0)
+
+    def test_365_nights_skip_missing_and_frozen_prices(self):
+        change_settings(jours_vente=365, jours_suivis=90)
+        nights = calendar(365)
+        fill_readings(nights[:5], COMPETITORS, [60, 70, 80, 90, 100, 110, 120])
+        fill_choices([nights[1]], maj="non")
+        with captured_logs():
+            scheduler.yield_revenue()
+        sent = {day for (_, day), _ in self.wubook.prices.items()}
+        self.assertNotIn(night(1), sent)
+        self.assertTrue(night(0) in sent)
+        self.assertNotIn(night(20), sent)
+
+
+class ExactPriceTests(unittest.TestCase):
+    def test_sparse_readings_send_the_exact_filled_prices(self):
+        with data_folder(), FakeWubook(free_rooms=32) as wubook:
+            database.fill_database()
+            change_settings(jours_vente=105)
+            nights = calendar(105)
+            fill_readings([nights[100], nights[103], nights[104]], COMPETITORS, [60, 70, 80, 90, 100, 110, 120])
+            history.save_competitor_price(nights[104], "IbisCannes", 4545, "xotelo")
+            fill_choices([nights[103]], maj="non")
+            with captured_logs():
+                scheduler.yield_revenue()
+            sent = {day: value for (room, day), value in wubook.prices.items() if room == SOLD_ROOM}
+            expected = {night(100): 82.5, night(101): 82.5, night(102): 82.5, night(104): 82.5}
+            self.assertEqual(sent, expected)
+            mine = history.my_prices()
+            recorded = {
+                pd.Timestamp(row.nuit).strftime("%d/%m/%Y"): row.prix
+                for row in mine.itertuples()
+            }
+            self.assertEqual(recorded, expected)
+
+
+class RequestTests(unittest.TestCase):
+    def setUp(self):
+        self.enterContext(data_folder())
+        database.fill_database()
+
+    def test_a_request_runs_once_and_is_removed_even_if_a_step_fails(self):
+        database.ask_update()
+        database.ask_update()
+        with (
+            FakeWubook(),
+            patch.object(scheduler, "find_price_today", side_effect=RuntimeError("échec")),
+            captured_logs() as logs,
+        ):
+            scheduler.watch_requests()
+        self.assertTrue(any("UPDATE_GO..." in line for line in logs), logs)
+        self.assertFalse(database.take_requests())
+        with captured_logs() as logs:
+            scheduler.watch_requests()
+        self.assertFalse(any("UPDATE_GO" in line for line in logs), logs)
 
 
 if __name__ == "__main__":
