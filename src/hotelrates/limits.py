@@ -8,6 +8,9 @@ from .database import read_settings
 # vont de 0,5 à 3,4 fois la médiane.
 MAX_COMPETITOR_PRICE = 1000
 OUTLIER_RATIO = 5
+# Le site d'un hôtel fermé peut afficher un prix provisoire : écarté sous cette part du prix le plus bas
+# jamais relevé ailleurs pour cet hôtel.
+MIN_OFFICIAL_RATIO = 0.5
 
 
 def price_bounds():

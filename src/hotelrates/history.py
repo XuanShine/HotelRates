@@ -311,6 +311,15 @@ def public_prices(first=None, last=None, hotel=None, adults=2, offer=None):
     return _offer_filter(frame, offer)
 
 
+def lowest_known_price(hotel):
+    """Prix le plus bas jamais relevé pour cet hôtel ailleurs que sur son propre site, ou None."""
+    known = select(func.min(PrixHotel.prix)).where(
+        PrixHotel.hotel == hotel, PrixHotel.prix > 0, PrixHotel.source.not_in((*MY_SOURCES, "direct")),
+    )
+    with open_to_read() as connection:
+        return connection.execute(known).scalar()
+
+
 def my_prices(first=None, last=None):
     """Mes prix envoyés à WuBook, du plus ancien au plus récent."""
     return _frame(price_query(first=first, last=last, hotel=my_hotel().short, adults=2, sent=True))

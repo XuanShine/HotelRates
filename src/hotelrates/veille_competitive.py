@@ -12,7 +12,7 @@ import pandas as pd
 from concurrent.futures import ThreadPoolExecutor
 from . import history
 from .database import find_hotel, followed, read_hotels, read_settings
-from .limits import MAX_COMPETITOR_PRICE, outliers
+from .limits import MAX_COMPETITOR_PRICE, MIN_OFFICIAL_RATIO, outliers
 from .models import ADULTS
 from .nights import calendar
 from .scraper import xotelo
@@ -30,7 +30,7 @@ _browsers = threading.BoundedSemaphore(MAX_BROWSERS)
 
 
 def _read_direct(hotel, night, adults=2):
-    """Prix du site de l'hôtel, None sans chambre, 0 sans site. Lève si le site échoue."""
+    """Prix du site de l'hôtel, None sans chambre, 0 sans site ou prix écarté. Lève si le site échoue."""
     if not hotel.direct:
         return 0
     site, _, key = hotel.direct.partition(":")
@@ -40,7 +40,15 @@ def _read_direct(hotel, night, adults=2):
             price = module.lowest_price(key, _night_date(night), adults)
     else:
         price = module.lowest_price(key, _night_date(night), adults)
-    return None if price is None else _plausible_price(price)
+    if price is None:
+        return None
+    price = _plausible_price(price)
+    # Cas réel : la Bellaudière affichait 30 € pendant sa fermeture, contre 75 € au plus bas ailleurs.
+    lowest = history.lowest_known_price(hotel.short)
+    if price and lowest and price < lowest * MIN_OFFICIAL_RATIO:
+        logger.warning(f"prix du site de {hotel.short} écarté, trop bas: {price} € (au plus bas ailleurs: {lowest:g} €)")
+        return 0
+    return price
 
 
 def _official_price(hotel, night):

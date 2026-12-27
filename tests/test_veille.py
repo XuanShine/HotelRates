@@ -468,6 +468,36 @@ class SourceTests(unittest.TestCase):
         ):
             self.assertEqual(veille_competitive.fetch_price("Casabella", "g666506-d6869362", day), (80, "xotelo"))
 
+    def test_an_official_price_far_below_every_known_price_is_ignored(self):
+        day = veille_competitive.date(2026, 12, 27)
+        database.fill_database()
+        hotel = next(row for row in database.read_hotels() if row.short == "Bellaudiere")
+        read_direct = veille_competitive.METHODS["direct"]  # la vraie lecture, remplacée dans setUp
+        reservit = patch("hotelrates.scraper.scrape_reservit.lowest_price", return_value=30.0)
+        with reservit:
+            self.assertEqual(read_direct(hotel, day), 30)  # rien à quoi le comparer
+            # Ni un ancien prix du site lui-même, ni un autre hôtel, ne sert de repère.
+            history.save_competitor_price(night(1), "Bellaudiere", 30, "direct")
+            history.save_competitor_price(night(2), "Bellaudiere", 75, "xotelo")
+            history.save_competitor_price(night(3), "Bellaudiere", None, "xotelo")
+            history.save_competitor_price(night(4), "EspritDAzur", 33, "xotelo")
+            with captured_logs() as logs:
+                self.assertEqual(read_direct(hotel, day), 0)
+            self.assertTrue(any("trop bas: 30 €" in line for line in logs), logs)
+            # Écarté n'est pas « complet » : les autres sites sont interrogés, puis rien n'est inventé.
+            with (
+                patch.object(veille_competitive, "_read_direct", read_direct),
+                patch.object(veille_competitive, "_agoda_price", return_value=0),
+                patch.object(veille_competitive, "_trip_price", return_value=0),
+                captured_logs(),
+            ):
+                for found, expected in ((None, (None, "xotelo")), (80, (80, "xotelo")), (0, (0, None))):
+                    with patch.object(veille_competitive, "_xotelo_price", return_value=found):
+                        self.assertEqual(veille_competitive.fetch_price("Bellaudiere", "g1", day), expected)
+        for price in (38.0, 73.0):
+            with patch("hotelrates.scraper.scrape_reservit.lowest_price", return_value=price):
+                self.assertEqual(read_direct(hotel, day), price)
+
     def test_fetch_price_falls_back_when_the_official_site_fails(self):
         day = veille_competitive.date(2027, 5, 12)
         with (
