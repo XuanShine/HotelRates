@@ -333,6 +333,16 @@ class CheapestTests(unittest.TestCase):
         ]))
         self.assertEqual(full["prix"].tolist()[:3], [80.0, 80.0, 85.0])
         self.assertTrue(pd.isna(full["prix"].iloc[3]))
+        # « sheet » avait été lu sur Xotelo : il ne masque pas un prix Xotelo plus récent, mais compte face à un autre site.
+        copied = history.cheapest(self.frame([
+            (pd.Timestamp("2027-01-01 10:00:00"), pd.Timestamp("2027-03-15"), "IbisCannes", 88.0, "sheet", 2),
+            (pd.Timestamp("2027-01-01 10:30:00"), pd.Timestamp("2027-03-15"), "IbisCannes", 90.0, "direct", 2),
+            (pd.Timestamp("2027-01-01 11:00:00"), pd.Timestamp("2027-03-15"), "IbisCannes", 235.0, "xotelo", 2),
+            (pd.Timestamp("2027-01-02 10:45:00"), pd.Timestamp("2027-03-15"), "IbisCannes", None, "xotelo", 2),
+        ]))
+        self.assertEqual(copied["prix"].tolist()[:3], [88.0, 88.0, 90.0])
+        self.assertEqual(copied["source"].tolist()[:3], ["sheet", "sheet", "direct"])
+        self.assertTrue(pd.isna(copied["prix"].iloc[3]))
         self.assertTrue(history.cheapest(rows.iloc[0:0]).empty)
 
     def test_public_prices_apply_cheapest_and_find_prices_stay_raw(self):

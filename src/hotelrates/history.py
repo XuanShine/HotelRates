@@ -265,23 +265,26 @@ def cheapest(readings):
     out["prix"] = out["prix"].astype(float)
     group = out.groupby(["nuit", "hotel", "adulte"], sort=False).ngroup().to_numpy()
     rank = pd.Series(range(len(out)), index=out.index, dtype=float)
-    prices, read_at = out["prix"].to_numpy(), out["releve_le"].to_numpy()
-    sources = list(dict.fromkeys(out["source"]))
-    eligible = {}
+    prices, read_at, names = out["prix"].to_numpy(), out["releve_le"].to_numpy(), out["source"].to_numpy()
+    # Les prix repris du Google Sheet avaient été lus sur Xotelo : c'est le même site.
+    site = out["source"].replace("sheet", "xotelo")
+    sources = list(dict.fromkeys(site))
+    eligible, origin = {}, {}
     for source in sources:
         # La ligne entière du dernier relevé : un sans-offre remplace l'ancien prix du même site.
-        last = rank.where(out["source"] == source).groupby(group, sort=False).ffill().to_numpy()
+        last = rank.where(site == source).groupby(group, sort=False).ffill().to_numpy()
         row = pd.Series(last).fillna(0).astype(int).to_numpy()
         fresh = pd.notna(last) & (read_at - read_at[row] <= CHEAPEST_WITHIN.to_timedelta64())
         eligible[source] = pd.Series(prices[row], index=out.index).where(fresh)
+        origin[source] = pd.Series(names[row], index=out.index, dtype=object)
     table = pd.DataFrame(eligible, index=out.index)
     best = table.min(axis=1, skipna=True)
     matrix = table[sources].to_numpy()
-    own = matrix[range(len(out)), out["source"].map({source: rank for rank, source in enumerate(sources)}).to_numpy()]
+    own = matrix[range(len(out)), site.map({source: column for column, source in enumerate(sources)}).to_numpy()]
     use_own = best.notna().to_numpy() & (own == best.to_numpy())
     fallback = pd.Series(pd.NA, index=out.index, dtype=object)
     for source in sources:
-        fallback = fallback.mask(fallback.isna() & (table[source] == best), source)
+        fallback = fallback.mask(fallback.isna() & (table[source] == best), origin[source])
     out["prix"] = best.where(best.notna(), out["prix"])
     out["source"] = out["source"].where(best.isna() | use_own, fallback)
     return out
