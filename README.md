@@ -52,6 +52,8 @@ Par défaut, seule la machine qui l'héberge y a accès. Pour l'ouvrir d'ailleur
 
 Si `data/hotelrates.db` contient encore les anciennes tables (`prix_concurrents`, `prix_par_adultes`, `mes_prix`), elles sont fusionnées automatiquement au premier démarrage dans `prixhotel` et `etatnuit`, après une copie de sauvegarde `data/hotelrates-avant-fusion-AAAA-MM-JJ-HHMMSS.db`.
 
+Les prix relevés sur Xotelo jusqu'au 27/12/2026 étaient hors taxes. Au premier démarrage, la TVA (10 %) est ajoutée une seule fois à ces prix et à ceux repris du Sheet, après une copie de sauvegarde `data/hotelrates-avant-tva-<date>.db`.
+
 Une fois tout vérifié, cette copie peut être supprimée. Pour revenir en arrière, arrêter les conteneurs et remettre la copie à la place de `data/hotelrates.db`.
 
 ### Compléter l'historique avec une ancienne copie du Sheet
@@ -98,7 +100,7 @@ Cliquer sur une nuit affiche son détail à droite (en bas sur téléphone) : oc
 Le menu « Paramètres » de l'interface a quatre pages. L'automate en tient compte sans redémarrage.
 
 - **Mon hôtel** : nom, ville, étoiles, chambres, notes Booking et Google. Pour information : ces champs ne changent pas mes prix.
-- **Liste des hôtels** : ajouter, modifier ou retirer un hôtel (nom, ville, TripAdvisor…). Les prix d'un concurrent comptent dans le calcul des miens ; ceux des autres, comme Esprit d'Azur, sont seulement relevés. Un hôtel ajouté reçoit sa colonne dans le Sheet au relevé suivant. Un hôtel retiré garde son historique et sa colonne. Les prix sont d'abord relevés sur Xotelo, puis sur Agoda et Trip.com, où l'hôtel est cherché par son nom et sa ville.
+- **Liste des hôtels** : ajouter, modifier ou retirer un hôtel (nom, ville, TripAdvisor…). Les prix d'un concurrent comptent dans le calcul des miens ; ceux des autres, comme Esprit d'Azur, sont seulement relevés. Un hôtel ajouté reçoit sa colonne dans le Sheet au relevé suivant. Un hôtel retiré garde son historique et sa colonne. Les prix sont d'abord relevés sur Xotelo, puis sur Agoda et Trip.com, où l'hôtel est cherché par son nom et sa ville. Sur Xotelo, seuls comptent Booking, Expedia, Hotels.com, Agoda, Trip.com et les sites officiels (liste `KEPT_SITES` de `scraper/xotelo.py`). Xotelo donne des prix hors taxes : l'automate y ajoute la TVA (10 %), sans la taxe de séjour.
 - **Synchro WuBook** : télécharger les types de chambres depuis WuBook (en lecture seule) et choisir pour chacun le champ « Synchro adulte » (1 à 4). Ce choix sert uniquement à lire mon prix en vente dans WuBook (affiché dans le Dashboard) ; rien n'y est envoyé.
 - **Autres paramètres** : nombre de nuits suivies, fréquence des relevés et du calcul, heure du relevé de ce soir, prix minimum et maximum.
 

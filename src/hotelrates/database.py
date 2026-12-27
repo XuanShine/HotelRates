@@ -109,14 +109,9 @@ def _upgrade(connection):
         connection.execute(text("ALTER TABLE reglages ADD COLUMN minutes_adultes INTEGER NOT NULL DEFAULT 30"))
 
 
-def _merge_old_tables(connection):
-    """Fusionne les anciennes tables de prix dans prixhotel et etatnuit, après une copie de sauvegarde."""
-    existing = set(inspect(connection).get_table_names())
-    present = [table for table in _OLD_TABLES if table in existing]
-    if not present:
-        return
-
-    copy_path = db_path().with_name(f"hotelrates-avant-fusion-{datetime.now():%Y-%m-%d-%H%M%S}.db")
+def _copy_database(reason):
+    """Copie de sauvegarde à côté de la base, avant de modifier ses prix. Renvoie son chemin."""
+    copy_path = db_path().with_name(f"hotelrates-avant-{reason}-{datetime.now():%Y-%m-%d-%H%M%S}.db")
     existed = copy_path.exists()
     try:
         with (
@@ -128,6 +123,20 @@ def _merge_old_tables(connection):
         if not existed and copy_path.is_file():
             copy_path.unlink(missing_ok=True)
         raise
+    return copy_path
+
+
+def _merge_old_tables(connection):
+    """Fusionne les anciennes tables de prix dans prixhotel et etatnuit, après une copie de sauvegarde.
+
+    Renvoie True si elle a fusionné, False sinon.
+    """
+    existing = set(inspect(connection).get_table_names())
+    present = [table for table in _OLD_TABLES if table in existing]
+    if not present:
+        return False
+
+    copy_path = _copy_database("fusion")
 
     copied = 0
     if "prix_concurrents" in existing:
@@ -153,6 +162,24 @@ def _merge_old_tables(connection):
     for table in present:
         connection.execute(text(f"DROP TABLE {table}"))
     logger.info(f"Anciennes tables fusionnées : {copied} prix repris (copie : {copy_path.name})")
+    return True
+
+
+def _add_vat_to_old_prices(connection, copied):
+    """Ajoute une seule fois la TVA (10 %) aux prix relevés hors taxes sur Xotelo jusqu'au 27/12/2026.
+
+    Les prix « sheet » en font partie : l'automate les avait lus sur Xotelo avant de les écrire dans le Sheet.
+    `user_version`, un nombre libre gardé par SQLite dans la base, vaut 1 une fois l'ajout fait.
+    `copied` : la base vient déjà d'être copiée par _merge_old_tables.
+    """
+    if connection.exec_driver_sql("PRAGMA user_version").scalar():
+        return
+    old_prices = "source IN ('xotelo', 'sheet') AND prix IS NOT NULL"
+    if connection.execute(text(f"SELECT 1 FROM prixhotel WHERE {old_prices} LIMIT 1")).first():
+        copy = "" if copied else f" (copie : {_copy_database('tva').name})"
+        count = connection.execute(text(f"UPDATE prixhotel SET prix = ROUND(ROUND(prix * 1.1, 2)) WHERE {old_prices}")).rowcount
+        logger.info(f"TVA ajoutée à {count} anciens prix{copy}")
+    connection.exec_driver_sql("PRAGMA user_version = 1")
 
 
 @contextmanager
@@ -164,7 +191,8 @@ def open_session():
         with engine.begin() as connection:
             SQLModel.metadata.create_all(connection)
             _upgrade(connection)
-            _merge_old_tables(connection)
+            merged = _merge_old_tables(connection)
+            _add_vat_to_old_prices(connection, copied=merged)
         with Session(engine) as session:
             if session.exec(select(Hotel)).first() is None:
                 session.add_all(first_hotels())

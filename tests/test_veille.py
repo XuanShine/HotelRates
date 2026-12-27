@@ -183,13 +183,46 @@ class SourceTests(unittest.TestCase):
             return patch.object(xotelo, "r", httpx.Client(transport=httpx.MockTransport(handler)))
 
         day = veille_competitive.date(2027, 5, 12)
-        rates = [{"rate": None}, {"rate": 80, "tax": 10}, {"rate": 85, "tax": None}, {"rate": 0}]
+        rates = [
+            {"name": "Vio.com", "rate": None},
+            {"name": "Agoda.com", "rate": 85, "tax": None},
+            {"name": "Booking.com", "rate": 80, "tax": 10},
+            {"name": "Trip.com", "rate": 0},
+        ]
         with run_with({"result": {"rates": rates}}):
-            self.assertEqual(xotelo.cost("g1-d1", day), 85)
-            self.assertEqual(xotelo.lowest_price("g1-d1", day, adults=3), 85)
-        self.assertEqual([params["adults"] for params in seen], ["2", "3"])
+            self.assertEqual(
+                xotelo.rates("g1-d1", day),
+                [xotelo.Rate("Booking.com", 88.0), xotelo.Rate("Agoda.com", 93.5)],
+            )
+            self.assertEqual(xotelo.cost("g1-d1", day), 88)
+            self.assertEqual(xotelo.lowest_price("g1-d1", day, adults=3), 88)
+        self.assertEqual([params["adults"] for params in seen], ["2", "2", "3"])
+
+        with run_with({"result": {"rates": [{"name": "ibis", "rate": 78, "tax": None}]}}):
+            self.assertEqual(xotelo.rates("g1-d1", day), [xotelo.Rate("ibis", 85.8)])
+            self.assertEqual(xotelo.lowest_price("g1-d1", day), 86)
+
+        with run_with({"result": {"rates": [
+            {"name": "ZenHotels.com", "rate": 60},
+            {"name": "Booking.com", "rate": 75},
+        ]}}):
+            self.assertEqual(
+                xotelo.rates("g1-d1", day),
+                [xotelo.Rate("ZenHotels.com", 66.0), xotelo.Rate("Booking.com", 82.5)],
+            )
+            self.assertEqual(xotelo.lowest_price("g1-d1", day), 83)
+
+        with run_with({"result": {"rates": [{"name": "Vio.com", "rate": 60}]}}):
+            self.assertEqual(len(xotelo.rates("g1-d1", day)), 1)
+            self.assertIsNone(xotelo.lowest_price("g1-d1", day))
+            self.assertEqual(xotelo.cost("g1-d1", day), 0)
+
+        for site in ("Official Site", "B&B Hotels", "ibis", "ibis Budget"):
+            with self.subTest(site=site), run_with({"result": {"rates": [{"name": site, "rate": 50}]}}):
+                self.assertEqual(xotelo.lowest_price("g1-d1", day), 55)
 
         with run_with({"result": {"rates": []}}):
+            self.assertEqual(xotelo.rates("g1-d1", day), [])
             self.assertEqual(xotelo.cost("g1-d1", day), 0)
             self.assertIsNone(xotelo.lowest_price("g1-d1", day, adults=1))
 

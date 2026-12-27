@@ -107,7 +107,7 @@ def _trip_price(hotel, night) -> int:
 def fetch_price(hotel, tr_key, night):
     """(prix, source) : site direct, puis Xotelo, puis Agoda, puis Trip.com.
 
-    Renvoie (None, "xotelo") si Xotelo a répondu sans offre et qu'aucune autre source n'a trouvé de prix,
+    Renvoie (None, "xotelo") si Xotelo a répondu sans offre d'un site retenu et qu'aucune autre source n'a trouvé de prix,
     ou (0, None) en cas d'échec ou de prix écarté partout.
     Agoda et Trip.com cherchent l'hôtel par son nom et sa ville ; sans ville dans la base, ils sont sautés.
     """

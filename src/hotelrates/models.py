@@ -20,7 +20,7 @@ class PrixHotel(SQLModel, table=True):
     releve_le: str = Field(primary_key=True)  # 2026-12-26 15:30:00, heure de Paris
     nuit: str = Field(primary_key=True)  # 2027-05-12
     hotel: str = Field(primary_key=True)  # Hotel.short
-    prix: float | None = None  # euros. Vide : aucune offre à ce relevé, hôtel complet ou fermé
+    prix: float | None = None  # euros, TVA comprise, sans la taxe de séjour. Vide : aucune offre à ce relevé, hôtel complet ou fermé
     source: str  # wubook, wubook-lu, direct, xotelo, agoda, trip, ou sheet (repris du Google Sheet)
     adulte: int = Field(primary_key=True)
 

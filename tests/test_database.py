@@ -21,6 +21,11 @@ from hotelrates.limits import price_bounds
 from hotelrates.models import Hotel, Settings, TypeChambre
 
 
+class FailingBackup(sqlite3.Connection):
+    def backup(self, *args, **kwargs):
+        raise OSError("disque plein")
+
+
 class HotelsTests(unittest.TestCase):
     def setUp(self):
         self.enterContext(data_folder())
@@ -35,7 +40,12 @@ class HotelsTests(unittest.TestCase):
         self.assertEqual(database.read_hotels(), database.first_hotels())
 
     def test_first_start_creates_price_tables(self):
-        database.fill_database()
+        with captured_logs() as logs:
+            database.fill_database()
+        self.assertEqual(logs, [])
+        self.assertEqual(list(history.db_path().parent.glob("hotelrates-avant-*.db")), [])
+        with closing(sqlite3.connect(history.db_path())) as db:
+            self.assertEqual(db.execute("PRAGMA user_version").fetchone(), (1,))
         self.assertEqual(history.summary()["count"], 0)
         df = pd.DataFrame({"LaPoste": [75, 80]}, index=pd.to_datetime(["2027-05-12", "2027-05-13"]))
         with captured_logs() as logs:
@@ -310,10 +320,6 @@ class HotelsTests(unittest.TestCase):
             db.execute("INSERT INTO prix_concurrents VALUES ('2026-12-20 08:00:00', '2027-05-12', 'LaPoste', 70, 'xotelo')")
             db.commit()
 
-        class FailingBackup(sqlite3.Connection):
-            def backup(self, *args, **kwargs):
-                raise OSError("disque plein")
-
         real_connect = sqlite3.connect
         with (
             patch.object(database.sqlite3, "connect", side_effect=lambda *a, **kw: real_connect(*a, factory=FailingBackup, **kw)),
@@ -324,6 +330,126 @@ class HotelsTests(unittest.TestCase):
         with closing(sqlite3.connect(history.db_path())) as db:
             self.assertEqual(db.execute("SELECT hotel, prix FROM prix_concurrents").fetchall(), [("LaPoste", 70.0)])
         self.assertEqual(list(history.db_path().parent.glob("hotelrates-avant-fusion-*.db")), [])
+
+    def test_vat_is_added_once_to_old_prices(self):
+        database.fill_database()
+        rows = [
+            ("2026-12-20 08:00:00", "2027-05-12", "LaPoste", 75, "xotelo", 2),
+            ("2026-12-20 08:00:00", "2027-05-12", "LaPoste", None, "xotelo", 3),
+            ("2026-12-20 09:00:00", "2027-05-12", "LaPoste", 81, "sheet", 2),
+            ("2026-12-20 10:00:00", "2027-05-12", "LaPoste", 100, "agoda", 2),
+            ("2026-12-20 11:00:00", "2027-05-12", "LaPoste", 110, "trip", 2),
+            ("2026-12-20 12:00:00", "2027-05-12", "LaPoste", 90, "direct", 2),
+            ("2026-12-20 13:00:00", "2027-05-12", "Aroma", 92.5, "wubook", 2),
+            ("2026-12-20 14:00:00", "2027-05-12", "Aroma", 95, "wubook-lu", 2),
+        ]
+        with closing(sqlite3.connect(history.db_path())) as db:
+            db.execute("PRAGMA user_version = 0")
+            db.executemany(
+                "INSERT INTO prixhotel (releve_le, nuit, hotel, prix, source, adulte) VALUES (?, ?, ?, ?, ?, ?)",
+                rows,
+            )
+            db.commit()
+
+        with captured_logs() as logs:
+            database.fill_database()
+        self.assertEqual(len(logs), 1, logs)
+        self.assertIn("hotelrates-avant-tva-", logs[0])
+
+        copies = sorted(history.db_path().parent.glob("hotelrates-avant-tva-*.db"))
+        self.assertEqual(len(copies), 1)
+
+        query = "SELECT source, adulte, prix FROM prixhotel ORDER BY releve_le, adulte"
+        with closing(sqlite3.connect(history.db_path())) as db:
+            self.assertEqual(db.execute("PRAGMA user_version").fetchone(), (1,))
+            self.assertEqual(db.execute(query).fetchall(), [
+                ("xotelo", 2, 83.0),
+                ("xotelo", 3, None),
+                ("sheet", 2, 89.0),
+                ("agoda", 2, 100.0),
+                ("trip", 2, 110.0),
+                ("direct", 2, 90.0),
+                ("wubook", 2, 92.5),
+                ("wubook-lu", 2, 95.0),
+            ])
+        # The backup contains the exact pre-VAT prices.
+        with closing(sqlite3.connect(copies[0])) as copy_db:
+            self.assertEqual(copy_db.execute(query).fetchall(), [
+                ("xotelo", 2, 75.0),
+                ("xotelo", 3, None),
+                ("sheet", 2, 81.0),
+                ("agoda", 2, 100.0),
+                ("trip", 2, 110.0),
+                ("direct", 2, 90.0),
+                ("wubook", 2, 92.5),
+                ("wubook-lu", 2, 95.0),
+            ])
+
+        # A second start changes nothing, logs nothing and creates no new backup.
+        with captured_logs() as logs:
+            database.fill_database()
+        self.assertEqual(logs, [])
+        self.assertEqual(sorted(history.db_path().parent.glob("hotelrates-avant-tva-*.db")), copies)
+        with closing(sqlite3.connect(history.db_path())) as db:
+            self.assertEqual(db.execute(query).fetchall()[0], ("xotelo", 2, 83.0))
+
+        # A xotelo price added afterwards is untouched by a third start.
+        history.save_competitor_price("2027-05-15", "LaPoste", 80, "xotelo")
+        with captured_logs() as logs:
+            database.fill_database()
+        self.assertEqual(logs, [])
+        self.assertEqual(history.competitor_prices("2027-05-15", "2027-05-15", "LaPoste")["prix"].tolist(), [80.0])
+
+    def test_vat_is_not_added_when_the_backup_fails(self):
+        database.fill_database()
+        with closing(sqlite3.connect(history.db_path())) as db:
+            db.execute("PRAGMA user_version = 0")
+            db.execute(
+                "INSERT INTO prixhotel (releve_le, nuit, hotel, prix, source, adulte) "
+                "VALUES ('2026-12-20 08:00:00', '2027-05-12', 'LaPoste', 75, 'xotelo', 2)"
+            )
+            db.commit()
+
+        real_connect = sqlite3.connect
+        with (
+            patch.object(database.sqlite3, "connect", side_effect=lambda *a, **kw: real_connect(*a, factory=FailingBackup, **kw)),
+            captured_logs() as logs,
+        ):
+            database.fill_database()
+        self.assertTrue(any(line.startswith("ERROR") for line in logs), logs)
+        with closing(sqlite3.connect(history.db_path())) as db:
+            self.assertEqual(db.execute("SELECT prix FROM prixhotel").fetchall(), [(75.0,)])
+            self.assertEqual(db.execute("PRAGMA user_version").fetchone(), (0,))
+        self.assertEqual(list(history.db_path().parent.glob("hotelrates-avant-tva-*.db")), [])
+
+    def test_simultaneous_starts_add_vat_once(self):
+        for _ in range(3):
+            with data_folder(), captured_logs() as logs:
+                database.fill_database()
+                with closing(sqlite3.connect(history.db_path())) as db:
+                    db.execute("PRAGMA user_version = 0")
+                    db.execute(
+                        "INSERT INTO prixhotel (releve_le, nuit, hotel, prix, source, adulte) "
+                        "VALUES ('2026-12-20 08:00:00', '2027-05-12', 'LaPoste', 70, 'xotelo', 2)"
+                    )
+                    db.commit()
+
+                ready = threading.Barrier(4)
+
+                def start(barrier=ready):
+                    barrier.wait()
+                    database.fill_database()
+
+                threads = [threading.Thread(target=start) for _ in range(4)]
+                for thread in threads:
+                    thread.start()
+                for thread in threads:
+                    thread.join()
+
+                self.assertFalse([line for line in logs if line.startswith("ERROR")], logs)
+                self.assertEqual(len(list(history.db_path().parent.glob("hotelrates-avant-tva-*.db"))), 1)
+                with closing(sqlite3.connect(history.db_path())) as db:
+                    self.assertEqual(db.execute("SELECT prix FROM prixhotel").fetchall(), [(77.0,)])
 
     def test_simultaneous_starts_merge_once_without_error(self):
         for _ in range(3):
@@ -545,12 +671,14 @@ class ModelTests(unittest.TestCase):
 
             with captured_logs() as logs:
                 database.fill_database()
-            self.assertEqual(logs, [])
+            self.assertEqual(len(logs), 1, logs)
+            self.assertIn("hotelrates-avant-tva-", logs[0])
 
             with closing(sqlite3.connect(history.db_path())) as db:
                 tables = {name for name, in db.execute("SELECT name FROM sqlite_master WHERE type='table'")}
                 self.assertIn("typechambre", tables)
                 self.assertEqual(db.execute("SELECT COUNT(*) FROM prixhotel").fetchone(), (1,))
+                self.assertEqual(db.execute("SELECT prix FROM prixhotel").fetchall(), [(83.0,)])
                 self.assertEqual(db.execute("SELECT COUNT(*) FROM etatnuit").fetchone(), (1,))
             self.assertEqual(len(database.read_hotels()), 2)
             self.assertEqual(database.read_settings().prix_min, 55)
