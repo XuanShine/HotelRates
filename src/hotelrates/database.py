@@ -39,25 +39,27 @@ def first_hotels():
     et Hotel de la Poste n'y sont pas.
     """
     return [
+        # Panorama est lu dans WuBook.
         Hotel(id="panorama", name="Hotel Panorama", ville="Grasse", short="Aroma", id_tripadvisor="g187224-d219923",
               mon_hotel=True, chambres=32, note_booking=7.2, note_google=3.2),
+        # La Poste (Cloudflare), B&B et Best Western refusent les programmes, on ne contourne pas.
         Hotel(id="laposte", name="Hotel de la Poste", ville="Peymeinade", short="LaPoste", id_tripadvisor="g1380878-d2184159",
               concurrent=True, chambres=13, note_booking=7.2, note_google=3.8),
-        # Son site est passé d'Octorate à Reservit : direct="scrape_casabella" ne trouve plus de prix.
         Hotel(id="casabella", name="Hotel Casabella", ville="Mouans-Sartoux", short="Casabella", id_tripadvisor="g666506-d6869362",
-              concurrent=True, etoiles=3, chambres=20, note_booking=8.7, note_google=4.5),
+              concurrent=True, etoiles=3, chambres=20, note_booking=8.7, note_google=4.5, direct="scrape_reservit:233/477513"),
         Hotel(id="bestwestern", name="Best Western Grasse", ville="Grasse", short="BestWestern", id_tripadvisor="g187224-d248537",
               concurrent=True, etoiles=4, chambres=64, note_booking=8.2, note_google=4.1),
         Hotel(id="bnbmouans", name="BnB Hotel Mouans Sartoux", ville="Mouans-Sartoux", short="BnBMouans", id_tripadvisor="g666506-d1071475",
               concurrent=True, etoiles=2, chambres=92, note_booking=7.7, note_google=3.4),
         Hotel(id="ibisbudgetcannes", name="Ibis Budget Cannes Centre", ville="Cannes", short="IbisCannes", id_tripadvisor="g187221-d584620",
-              concurrent=True, etoiles=2, chambres=102, note_booking=7.3, note_google=3.7),
+              concurrent=True, etoiles=2, chambres=102, note_booking=7.3, note_google=3.7, direct="scrape_accor:5493"),
         Hotel(id="ibismouans", name="Ibis Mouans Sartoux", ville="Mouans-Sartoux", short="IbisMouans", id_tripadvisor="g666506-d1200941",
-              concurrent=True, etoiles=3, chambres=70, note_booking=7.9, note_google=4.1),
+              concurrent=True, etoiles=3, chambres=70, note_booking=7.9, note_google=4.1, direct="scrape_accor:6866"),
         Hotel(id="bellaudiere", name="Hotel Bellaudiere", ville="Grasse", short="Bellaudiere", id_tripadvisor="g187224-d219924",
-              concurrent=True, etoiles=2, chambres=14, note_booking=8.3, note_google=4.4),
+              concurrent=True, etoiles=2, chambres=14, note_booking=8.3, note_google=4.4, direct="scrape_reservit:233/2381"),
         Hotel(id="espritdazur", name="Hotel Esprit d'Azur Nice", ville="Nice", short="EspritDAzur", id_tripadvisor="g187234-d197206",
-              concurrent=False, etoiles=3, chambres=37, note_booking=8.9, note_google=4.5),
+              concurrent=False, etoiles=3, chambres=37, note_booking=8.9, note_google=4.5,
+              direct="scrape_siteminder:HotelEspritdAzurdirect/15760"),
     ]
 
 
@@ -185,6 +187,23 @@ def _add_vat_to_old_prices(connection, copied):
     connection.exec_driver_sql("PRAGMA user_version = 1")
 
 
+def _add_official_sites(connection):
+    """Remplit `direct` une seule fois, sans écraser un choix déjà fait dans la base."""
+    if connection.exec_driver_sql("PRAGMA user_version").scalar() >= 2:
+        return
+    for hotel in first_hotels():
+        if not hotel.direct:
+            continue
+        connection.execute(
+            text(
+                "UPDATE hotel SET direct = :direct WHERE id_tripadvisor = :id_tripadvisor "
+                "AND (direct IS NULL OR direct = '' OR direct = 'scrape_casabella')"
+            ),
+            {"direct": hotel.direct, "id_tripadvisor": hotel.id_tripadvisor},
+        )
+    connection.exec_driver_sql("PRAGMA user_version = 2")
+
+
 def _blank(value):
     if value is None:
         return None
@@ -255,6 +274,7 @@ def open_session():
             _upgrade(connection)
             merged = _merge_old_tables(connection)
             _add_vat_to_old_prices(connection, copied=merged)
+            _add_official_sites(connection)
             if not had_choices:
                 _take_choices(connection)
         with Session(engine) as session:

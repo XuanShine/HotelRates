@@ -79,7 +79,7 @@ class Hotel(SQLModel, table=True):
     short: str = Field(unique=True)  # nom court, et nom de l'hôtel dans l'historique des prix
     id_tripadvisor: str = Field(unique=True)  # sert à relever les prix sur Xotelo
     url_expedia: str | None = None
-    direct: str | None = None  # module de scraper/ qui lit le site de l'hôtel, par exemple « scrape_casabella »
+    direct: str | None = None  # module de scraper/ et identifiant de l'hôtel sur son site, par exemple « scrape_reservit:233/477513 »
 
     mon_hotel: bool = False
     concurrent: bool = False  # vrai : compte dans le calcul de mes prix. Faux : prix relevés, sans effet sur les miens

@@ -3,7 +3,7 @@
 Chaque relevé s'ajoute aux précédents dans `prixhotel` (et l'état de mes nuits dans `etatnuit`),
 pour suivre les prix d'une année sur l'autre.
 
-L'automate et l'API écrivent, l'interface et l'API lisent. Les heures sont celles de Paris.
+L'automate, le relevé groupé de l'interface et l'API écrivent, l'interface et l'API lisent. Les heures sont celles de Paris.
 """
 from datetime import datetime
 
@@ -15,6 +15,8 @@ from sqlmodel import select
 from .database import my_hotel, open_session, open_to_read
 from .models import EtatNuit, MY_SOURCES, PrixHotel, WUBOOK, WUBOOK_READ
 from .paths import db_path
+
+CHEAPEST_WITHIN = pd.Timedelta(hours=24)
 
 
 def _now():
@@ -61,9 +63,9 @@ def _price_row(read_at, night, hotel, price, source, adults=2):
     }
 
 
-def save_competitor_price(night, hotel, price, source):
-    """Enregistre un prix concurrent (ou None si aucune offre) pour 2 adultes."""
-    return _save(prices=[_price_row(_now(), night, hotel, price, source)])
+def save_competitor_price(night, hotel, price, source, adults=2):
+    """Enregistre un prix public (ou None si aucune offre) pour le nombre d'adultes donné."""
+    return _save(prices=[_price_row(_now(), night, hotel, price, source, adults)])
 
 
 def save_prices_by_adults(night, readings):
@@ -250,15 +252,60 @@ def _frame(statement):
         )
 
 
+def cheapest(readings):
+    """Même tableau, avec pour chaque ligne le prix le moins cher des dernières 24 heures.
+
+    Pour chaque (nuit, hôtel, adulte), on retient le dernier relevé de chaque source
+    s'il a au plus 24 h, puis le moins cher. Un sans-offre remplace le prix du même site,
+    pas celui lu ailleurs.
+    """
+    if readings.empty:
+        return readings
+    out = readings.copy()
+    out["prix"] = out["prix"].astype(float)
+    group = out.groupby(["nuit", "hotel", "adulte"], sort=False).ngroup().to_numpy()
+    rank = pd.Series(range(len(out)), index=out.index, dtype=float)
+    prices, read_at = out["prix"].to_numpy(), out["releve_le"].to_numpy()
+    sources = list(dict.fromkeys(out["source"]))
+    eligible = {}
+    for source in sources:
+        # La ligne entière du dernier relevé : un sans-offre remplace l'ancien prix du même site.
+        last = rank.where(out["source"] == source).groupby(group, sort=False).ffill().to_numpy()
+        row = pd.Series(last).fillna(0).astype(int).to_numpy()
+        fresh = pd.notna(last) & (read_at - read_at[row] <= CHEAPEST_WITHIN.to_timedelta64())
+        eligible[source] = pd.Series(prices[row], index=out.index).where(fresh)
+    table = pd.DataFrame(eligible, index=out.index)
+    best = table.min(axis=1, skipna=True)
+    matrix = table[sources].to_numpy()
+    own = matrix[range(len(out)), out["source"].map({source: rank for rank, source in enumerate(sources)}).to_numpy()]
+    use_own = best.notna().to_numpy() & (own == best.to_numpy())
+    fallback = pd.Series(pd.NA, index=out.index, dtype=object)
+    for source in sources:
+        fallback = fallback.mask(fallback.isna() & (table[source] == best), source)
+    out["prix"] = best.where(best.notna(), out["prix"])
+    out["source"] = out["source"].where(best.isna() | use_own, fallback)
+    return out
+
+
+def _offer_filter(frame, offer):
+    if offer is True:
+        return frame[frame["prix"].notna()]
+    if offer is False:
+        return frame[frame["prix"].isna()]
+    return frame
+
+
 def competitor_prices(first=None, last=None, hotel=None, adults=2, offer=None):
     """Prix publics des autres hôtels (le mien exclu), du plus ancien au plus récent."""
-    statement = price_query(first=first, last=last, hotel=hotel, adults=adults, sent=False, offer=offer)
-    return _frame(statement.where(PrixHotel.hotel != my_hotel().short))
+    statement = price_query(first=first, last=last, hotel=hotel, adults=adults, sent=False)
+    frame = cheapest(_frame(statement.where(PrixHotel.hotel != my_hotel().short)))
+    return _offer_filter(frame, offer)
 
 
 def public_prices(first=None, last=None, hotel=None, adults=2, offer=None):
     """Prix publics (le mien compris), du plus ancien au plus récent."""
-    return _frame(price_query(first=first, last=last, hotel=hotel, adults=adults, sent=False, offer=offer))
+    frame = cheapest(_frame(price_query(first=first, last=last, hotel=hotel, adults=adults, sent=False)))
+    return _offer_filter(frame, offer)
 
 
 def my_prices(first=None, last=None):

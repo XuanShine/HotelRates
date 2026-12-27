@@ -401,7 +401,7 @@ class PagesTests(unittest.IsolatedAsyncioTestCase):
             history.save_competitor_price(iso(0), "LaPoste", 76, "xotelo")
             history.save_read_prices({2: {iso(0): 80.0}})
         with patch.object(history, "_now", return_value=recent):
-            history.save_competitor_price(iso(0), "LaPoste", 82, "agoda")
+            history.save_competitor_price(iso(0), "LaPoste", 82, "xotelo")
             history.save_competitor_price(iso(0), "Casabella", None, "xotelo")
             history.save_read_prices({2: {iso(0): 78.0}})
 

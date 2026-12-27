@@ -145,11 +145,11 @@ class Snapshot:
         loaded = nights.load_nights()
         last = loaded.index[-1]
         public = history.public_prices(self.today, last, adults=2)
-        latest = history.latest_prices(self.today, last, adults=2)
+        latest = history.latest_prices(self.today, last, adults=2, sent=True)
         hotels = list(followed())
         self.competitors = pd.DataFrame(index=loaded.index, columns=hotels, dtype=float)
-        if not latest.empty:
-            shown = latest[~latest["source"].isin(MY_SOURCES)].drop_duplicates(["nuit", "hotel"], keep="last")
+        if not public.empty:
+            shown = public.drop_duplicates(["nuit", "hotel"], keep="last")
             if not shown.empty:
                 pivoted = shown.pivot(index="nuit", columns="hotel", values="prix").astype(float)
                 self.competitors = pivoted.reindex(index=loaded.index, columns=hotels)

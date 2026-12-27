@@ -65,6 +65,13 @@ class HistoryTests(unittest.TestCase):
         self.assertEqual((summary["first"], summary["last"]), (pd.Timestamp("2027-05-12"), pd.Timestamp("2027-05-14")))
         self.assertEqual(summary["hotels"], ["IbisCannes", "LaPoste"])
 
+    def test_a_reading_can_be_saved_for_three_adults(self):
+        history.save_competitor_price("2027-05-12", "LaPoste", 140, "xotelo", adults=3)
+        found = history.public_prices("2027-05-12", "2027-05-12", "LaPoste", adults=3)
+        self.assertEqual(found["prix"].tolist(), [140])
+        self.assertEqual(found["adulte"].tolist(), [3])
+        self.assertTrue(history.public_prices("2027-05-12", "2027-05-12", "LaPoste", adults=2).empty)
+
     def test_only_changes_of_my_nights_are_kept(self):
         with at("2026-12-26 10:00:00"):
             self.assertEqual(history.save_my_nights(self.my_nights()), 4)  # 2 prices + 2 night states
@@ -273,6 +280,72 @@ class RecordingTests(unittest.TestCase):
             with captured_logs() as logs:
                 scheduler.find_price_today()
         self.assertTrue([line for line in logs if "FAILED" in line], logs)
+
+
+class CheapestTests(unittest.TestCase):
+    def frame(self, rows):
+        return pd.DataFrame(rows, columns=["releve_le", "nuit", "hotel", "prix", "source", "adulte"])
+
+    def test_cheapest_keeps_order_and_raw_api_readings(self):
+        rows = self.frame([
+            (pd.Timestamp("2027-01-01 10:00:00"), pd.Timestamp("2027-02-01"), "LaPoste", 90.0, "xotelo", 2),
+            (pd.Timestamp("2027-01-01 11:00:00"), pd.Timestamp("2027-02-01"), "LaPoste", 80.0, "agoda", 2),
+            (pd.Timestamp("2027-01-01 12:00:00"), pd.Timestamp("2027-02-01"), "LaPoste", 95.0, "xotelo", 2),
+            (pd.Timestamp("2027-01-01 12:00:00"), pd.Timestamp("2027-02-01"), "Casabella", 70.0, "xotelo", 2),
+            (pd.Timestamp("2027-01-01 12:00:00"), pd.Timestamp("2027-02-01"), "LaPoste", 60.0, "xotelo", 3),
+        ])
+        found = history.cheapest(rows)
+        self.assertEqual(found["releve_le"].tolist(), rows["releve_le"].tolist())
+        self.assertEqual(found["prix"].tolist(), [90.0, 80.0, 80.0, 70.0, 60.0])
+        self.assertEqual(found["source"].tolist(), ["xotelo", "agoda", "agoda", "xotelo", "xotelo"])
+        risen = history.cheapest(self.frame([
+            (pd.Timestamp("2027-01-01 10:00:00"), pd.Timestamp("2027-02-01"), "LaPoste", 80.0, "xotelo", 2),
+            (pd.Timestamp("2027-01-01 11:00:00"), pd.Timestamp("2027-02-01"), "LaPoste", 100.0, "xotelo", 2),
+        ]))
+        self.assertEqual(risen["prix"].tolist(), [80.0, 100.0])
+        old = history.cheapest(self.frame([
+            (pd.Timestamp("2027-01-01 10:00:00"), pd.Timestamp("2027-02-01"), "LaPoste", 70.0, "agoda", 2),
+            (pd.Timestamp("2027-01-02 10:00:01"), pd.Timestamp("2027-02-01"), "LaPoste", 90.0, "xotelo", 2),
+        ]))
+        self.assertEqual(old["prix"].tolist(), [70.0, 90.0])
+        edge = history.cheapest(self.frame([
+            (pd.Timestamp("2027-01-01 10:00:00"), pd.Timestamp("2027-02-01"), "LaPoste", 70.0, "agoda", 2),
+            (pd.Timestamp("2027-01-02 10:00:00"), pd.Timestamp("2027-02-01"), "LaPoste", 90.0, "xotelo", 2),
+        ]))
+        self.assertEqual(edge["prix"].tolist(), [70.0, 70.0])
+        none = history.cheapest(self.frame([
+            (pd.Timestamp("2027-01-01 10:00:00"), pd.Timestamp("2027-02-01"), "LaPoste", 80.0, "agoda", 2),
+            (pd.Timestamp("2027-01-01 11:00:00"), pd.Timestamp("2027-02-01"), "LaPoste", None, "xotelo", 2),
+        ]))
+        self.assertEqual(none["prix"].tolist()[1], 80.0)
+        both = history.cheapest(self.frame([
+            (pd.Timestamp("2027-01-01 10:00:00"), pd.Timestamp("2027-02-01"), "LaPoste", None, "agoda", 2),
+            (pd.Timestamp("2027-01-01 11:00:00"), pd.Timestamp("2027-02-01"), "LaPoste", None, "xotelo", 2),
+        ]))
+        self.assertTrue(both["prix"].isna().all())
+        self.assertEqual(both["source"].tolist(), ["agoda", "xotelo"])
+        # Le même site n'a plus de chambre : son ancien prix ne compte plus, même récent.
+        full = history.cheapest(self.frame([
+            (pd.Timestamp("2027-01-01 10:00:00"), pd.Timestamp("2027-02-01"), "LaPoste", 80.0, "xotelo", 2),
+            (pd.Timestamp("2027-01-01 10:30:00"), pd.Timestamp("2027-02-01"), "LaPoste", 85.0, "agoda", 2),
+            (pd.Timestamp("2027-01-01 11:00:00"), pd.Timestamp("2027-02-01"), "LaPoste", None, "xotelo", 2),
+            (pd.Timestamp("2027-01-03 11:00:00"), pd.Timestamp("2027-02-01"), "LaPoste", None, "xotelo", 2),
+        ]))
+        self.assertEqual(full["prix"].tolist()[:3], [80.0, 80.0, 85.0])
+        self.assertTrue(pd.isna(full["prix"].iloc[3]))
+        self.assertTrue(history.cheapest(rows.iloc[0:0]).empty)
+
+    def test_public_prices_apply_cheapest_and_find_prices_stay_raw(self):
+        self.enterContext(data_folder())
+        with at("2026-12-26 10:00:00"):
+            history.save_competitor_price("2027-05-12", "LaPoste", 90, "xotelo")
+        with at("2026-12-26 11:00:00"):
+            history.save_competitor_price("2027-05-12", "LaPoste", 80, "agoda")
+        public = history.competitor_prices("2027-05-12", "2027-05-12", "LaPoste")
+        self.assertEqual(public["prix"].tolist(), [90.0, 80.0])
+        raw = history.find_prices(hotel="LaPoste", sent=False)
+        self.assertEqual([row["prix"] for row in raw], [90.0, 80.0])
+        self.assertEqual([row["source"] for row in raw], ["xotelo", "agoda"])
 
 
 if __name__ == "__main__":

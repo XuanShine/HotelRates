@@ -27,6 +27,7 @@ services:
     container_name: hotelrates-ui
     command: python run_ui.py
     restart: unless-stopped
+    init: true  # récupère les processus Chromium terminés (page « Récupérer les prix »)
     logging: *logging
     ports:
       # UI_HOST=0.0.0.0 dans .env ouvre l'interface aux autres appareils du réseau

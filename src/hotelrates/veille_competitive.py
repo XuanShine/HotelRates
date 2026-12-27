@@ -5,6 +5,9 @@
 # TODO : re-vérifier les prix avec un algo et un scraping xotelo avancée (sur plusiers jours)
 # TODO : scraper avec booking, expedia, sur le site de l’hôtel, trivago, tripadvisor
 
+import random
+import threading
+
 import pandas as pd
 from concurrent.futures import ThreadPoolExecutor
 from . import history
@@ -21,25 +24,32 @@ from loguru import logger
 
 # Dernier essai de chaque couple (nuit, hôtel) : un échec n'est pas enregistré et reviendrait toujours en tête.
 _attempts = {}
+# Agoda, Trip.com et le site d'Accor ouvrent chacun un Chromium, deux à la fois au plus même si plusieurs scripts tournent.
+MAX_BROWSERS = 2
+_browsers = threading.BoundedSemaphore(MAX_BROWSERS)
 
 
-def _direct_price(module_name, night):
-    """Call hotelrates.scraper.<module>.cost(night). 0 if missing or failed."""
+def _read_direct(hotel, night, adults=2):
+    """Prix du site de l'hôtel, None sans chambre, 0 sans site. Lève si le site échoue."""
+    if not hotel.direct:
+        return 0
+    site, _, key = hotel.direct.partition(":")
+    module = importlib.import_module(f"hotelrates.scraper.{site}")
+    if getattr(module, "USES_BROWSER", False):
+        with _browsers:
+            price = module.lowest_price(key, _night_date(night), adults)
+    else:
+        price = module.lowest_price(key, _night_date(night), adults)
+    return None if price is None else _plausible_price(price)
+
+
+def _official_price(hotel, night):
+    """Prix du site de l'hôtel. 0 en cas d'erreur, None s'il n'y a plus de chambre."""
     try:
-        mod = importlib.import_module(f"hotelrates.scraper.{module_name}")
+        return _read_direct(hotel, night)
     except Exception as e:
-        logger.warning(f"import scraper {module_name}: {e}")
+        logger.warning(f"site de {hotel.short} a échoué: {e}")
         return 0
-    cost_fn = getattr(mod, "cost", None)
-    if cost_fn is None:
-        logger.warning(f"{module_name} n'expose pas cost()")
-        return 0
-    try:
-        price = cost_fn(night)
-    except Exception as e:
-        logger.warning(f"{module_name}.cost a échoué: {e}")
-        return 0
-    return _plausible_price(price)
 
 
 def _night_date(night) -> date:
@@ -55,7 +65,7 @@ def _plausible_price(price) -> int:
     if not price or price is False:
         return 0
     try:
-        value = int(price)
+        value = int(float(price) + 0.5)  # 0,50 vers le haut, comme Xotelo
     except (TypeError, ValueError):
         return 0
     if value > MAX_COMPETITOR_PRICE:
@@ -76,66 +86,126 @@ def _xotelo_price(tr_key, night) -> int | None:
     return _plausible_price(price)
 
 
-def _agoda_price(hotel, night) -> int:
-    """Prix Agoda d'un hôtel. 0 si absent ou en erreur."""
+def _read_xotelo(hotel, night, adults=2):
+    """Prix Xotelo, None sans offre. Lève si le site ne répond pas."""
+    price = xotelo.lowest_price(hotel.id_tripadvisor, night, adults)
+    if price is None:
+        return None
+    return _plausible_price(price)
+
+
+def _read_agoda(hotel, night, adults=2):
+    """Prix Agoda, 0 si pas de ville, pas de carte ou prix écarté. Lève si le site ne répond pas."""
+    if not hotel.ville:
+        return 0
     from .scraper.scrape_agoda import hotel_price
 
+    with _browsers:
+        card = hotel_price(hotel.name, hotel.ville, _night_date(night), headless=True, adults=adults)
+    return _plausible_price(card.price_eur) if card else 0
+
+
+def _read_trip(hotel, night, adults=2):
+    """Prix Trip.com, 0 si pas de ville, pas de carte ou prix écarté. Lève si le site ne répond pas."""
+    if not hotel.ville:
+        return 0
+    from .scraper.scrape_trip import hotel_price
+
+    with _browsers:
+        card = hotel_price(hotel.name, hotel.ville, _night_date(night), adults=adults)
+    return _plausible_price(card.price_eur) if card else 0
+
+
+def _agoda_price(hotel, night) -> int:
+    """Prix Agoda d'un hôtel. 0 si absent ou en erreur."""
     try:
-        card = hotel_price(hotel.name, hotel.ville, _night_date(night), headless=True)
+        return _read_agoda(hotel, night)
     except Exception as e:
         logger.warning(f"scrape_agoda a échoué pour {hotel.short}: {e}")
         return 0
-    return _plausible_price(card.price_eur) if card else 0
 
 
 def _trip_price(hotel, night) -> int:
     """Prix Trip.com d'un hôtel. 0 si absent ou en erreur."""
-    from .scraper.scrape_trip import hotel_price
-
     try:
-        card = hotel_price(hotel.name, hotel.ville, _night_date(night))
+        return _read_trip(hotel, night)
     except Exception as e:
         logger.warning(f"scrape_trip a échoué pour {hotel.short}: {e}")
         return 0
-    return _plausible_price(card.price_eur) if card else 0
+
+
+# Ajouter un site = ajouter sa fonction ici, sa durée dans bulk_fetch.SECONDS et son nom dans SOURCES.
+METHODS = {"direct": _read_direct, "xotelo": _read_xotelo, "agoda": _read_agoda, "trip": _read_trip}
+
+
+class NoAnswer(Exception):
+    """Aucune méthode n'a répondu."""
 
 
 def fetch_price(hotel, tr_key, night):
-    """(prix, source) : site direct, puis Xotelo, puis Agoda, puis Trip.com.
+    """(prix, source) : site de l'hôtel et Xotelo, le moins cher, puis Agoda, puis Trip.com.
 
-    Renvoie (None, "xotelo") si Xotelo a répondu sans offre d'un site retenu et qu'aucune autre source n'a trouvé de prix,
-    ou (0, None) en cas d'échec ou de prix écarté partout.
+    Sans prix nulle part : (None, "xotelo") si Xotelo dit qu'il n'y a plus de chambre,
+    sinon (None, "direct") si le site de l'hôtel le dit, sinon (0, None).
     Agoda et Trip.com cherchent l'hôtel par son nom et sa ville ; sans ville dans la base, ils sont sautés.
     """
     record = find_hotel(hotel)
-    if record and record.direct:
-        price = _direct_price(record.direct, night)
-        if price > 0:
-            logger.debug(f"{hotel} via {record.direct}: {price}")
-            return price, "direct"
-        logger.info(f"{hotel}: {record.direct} sans prix, fallback xotelo")
-
+    official = _official_price(record, night) if record and record.direct else 0
     xotelo_price = _xotelo_price(tr_key, night)
+    choices = []
+    if official:
+        choices.append((official, "direct"))
     if xotelo_price:
-        logger.debug(f"{hotel} via xotelo: {xotelo_price}")
-        return xotelo_price, "xotelo"
-    no_offer = (None, "xotelo") if xotelo_price is None else (0, None)
+        choices.append((xotelo_price, "xotelo"))
+    if choices:
+        price, source = min(choices)
+        logger.debug(f"{hotel} via {source}: {price}")
+        return price, source
     if record is None or not record.ville:
-        logger.info(f"{hotel}: xotelo sans prix, et pas de ville pour chercher sur Agoda et Trip.com")
-        return no_offer
-    logger.info(f"{hotel}: xotelo sans prix, fallback scrape_agoda")
+        logger.info(f"{hotel}: ni site ni xotelo, et pas de ville pour chercher sur Agoda et Trip.com")
+    else:
+        logger.info(f"{hotel}: ni site ni xotelo, fallback scrape_agoda")
+        price = _agoda_price(record, night)
+        if price > 0:
+            logger.debug(f"{hotel} via scrape_agoda: {price}")
+            return price, "agoda"
+        logger.info(f"{hotel}: scrape_agoda sans prix, fallback scrape_trip")
+        price = _trip_price(record, night)
+        if price > 0:
+            logger.debug(f"{hotel} via scrape_trip: {price}")
+            return price, "trip"
+    if xotelo_price is None:
+        return None, "xotelo"
+    if official is None:
+        return None, "direct"
+    return 0, None
 
-    price = _agoda_price(record, night)
-    if price > 0:
-        logger.debug(f"{hotel} via scrape_agoda: {price}")
-        return price, "agoda"
-    logger.info(f"{hotel}: scrape_agoda sans prix, fallback scrape_trip")
 
-    price = _trip_price(record, night)
-    if price > 0:
-        logger.debug(f"{hotel} via scrape_trip: {price}")
-        return price, "trip"
-    return no_offer
+def fetch_reading(hotel, night, adults=2, methods=tuple(METHODS)):
+    """(prix, source) d'un hôtel pour 1 à 4 adultes, méthodes tirées au sort.
+
+    Premier prix trouvé : (prix, méthode). Un None de n'importe quelle méthode veut dire sans offre.
+    Rien trouvé : (None, première méthode qui a dit None), sinon (0, None) = introuvable.
+    Si aucune méthode n'a répondu, lève NoAnswer.
+    """
+    answered = False
+    no_offer = None
+    for method in random.sample(list(methods), len(methods)):
+        try:
+            price = METHODS[method](hotel, night, adults)
+        except Exception as e:
+            logger.warning(f"{method} a échoué pour {hotel.short}: {e}")
+            continue
+        answered = True
+        if price:
+            return price, method
+        if price is None and no_offer is None:
+            no_offer = method
+    if not answered:
+        raise NoAnswer("aucune méthode n'a répondu")
+    if no_offer:
+        return None, no_offer
+    return 0, None
 
 
 def _pair_key(night, hotel):

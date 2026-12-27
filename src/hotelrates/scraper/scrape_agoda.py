@@ -24,6 +24,7 @@ import requests
 from playwright.sync_api import Page, TimeoutError as PlaywrightTimeoutError, sync_playwright
 
 from .matching import best_match, best_matches, in_city, words
+from .xotelo import VAT
 
 AGODA_SEARCH_URL = "https://www.agoda.com/fr-fr/search"
 AGODA_SUGGEST_URL = (
@@ -278,6 +279,28 @@ def _browser_page(headless: bool = True):
             browser.close()
 
 
+def _prices_without_city_tax(payload):
+    """{nom: prix} TVA comprise, sans taxe de séjour. Tolère les champs absents."""
+    prices = {}
+    properties = (((payload or {}).get("data") or {}).get("citySearch") or {}).get("properties") or []
+    for item in properties:
+        summary = ((item.get("content") or {}).get("informationSummary") or {})
+        names = [summary.get(key) for key in ("localeName", "defaultName", "displayName") if summary.get(key)]
+        try:
+            pricing = item["pricing"]["offers"][0]["roomOffers"][0]["room"]["pricing"][0]
+            exclusive = pricing["price"]["perNight"]["exclusive"]["display"]
+            inclusive = pricing["price"]["perNight"]["inclusive"]["display"]
+        except (KeyError, IndexError, TypeError):
+            continue
+        if exclusive is None or inclusive is None:
+            continue
+        # inclusive contient TVA et taxe de séjour ; le min évite d'ajouter une TVA à un loueur qui n'en a pas.
+        price = round(min(float(exclusive) * (1 + VAT), float(inclusive)), 2)
+        for name in names:
+            prices[name] = price
+    return prices
+
+
 def _open_results(
     page: Page,
     city_id: int,
@@ -288,18 +311,40 @@ def _open_results(
     limit: int,
     hotel_id: int | None = None,
 ) -> list[HotelPrice]:
-    url = build_search_url(city_id, checkin, checkout, adults, rooms, hotel_id=hotel_id)
-    page.goto(url, wait_until="domcontentloaded", timeout=45000)
-    _dismiss_consent(page)
+    details = {}
+
+    def remember(response):
+        if "agoda.com/graphql/search" not in response.url:
+            return
+        try:
+            details.update(_prices_without_city_tax(response.json()))
+        except Exception:
+            return
+
+    page.on("response", remember)
     try:
-        page.wait_for_selector('[data-selenium="hotel-item"]', timeout=20000)
-    except PlaywrightTimeoutError as exc:
-        body_text = page.locator("body").inner_text(timeout=5000)
-        if re.search(r"captcha|robot|verify|challenge|forbidden", body_text, re.I):
-            raise RuntimeError("Agoda a probablement déclenché une protection anti-bot.") from exc
-        return []
-    page.wait_for_timeout(1500)
-    return load_all_results(page, limit)
+        url = build_search_url(city_id, checkin, checkout, adults, rooms, hotel_id=hotel_id)
+        page.goto(url, wait_until="domcontentloaded", timeout=45000)
+        _dismiss_consent(page)
+        try:
+            page.wait_for_selector('[data-selenium="hotel-item"]', timeout=20000)
+        except PlaywrightTimeoutError as exc:
+            body_text = page.locator("body").inner_text(timeout=5000)
+            if re.search(r"captcha|robot|verify|challenge|forbidden", body_text, re.I):
+                raise RuntimeError("Agoda a probablement déclenché une protection anti-bot.") from exc
+            return []
+        page.wait_for_timeout(1500)
+        cards = load_all_results(page, limit)
+    finally:
+        page.remove_listener("response", remember)
+    kept = []
+    for card in cards:
+        if card.name in details:
+            card.price_eur = details[card.name]
+            kept.append(card)
+    if cards and not details:
+        raise RuntimeError("Détail des prix Agoda absent")
+    return kept
 
 
 def _price_on_page(
@@ -332,6 +377,7 @@ def hotel_price(
     checkin: date,
     checkout: date | None = None,
     headless: bool = True,
+    adults: int = 2,
 ) -> HotelPrice | None:
     """Prix Agoda d'un hôtel pour une nuit, ou None s'il est absent."""
     if find_city(ville) is None:
@@ -339,7 +385,7 @@ def hotel_price(
     if checkout is None:
         checkout = checkin + timedelta(days=1)
     with _browser_page(headless=headless) as page:
-        return _price_on_page(page, name, ville, checkin, checkout)
+        return _price_on_page(page, name, ville, checkin, checkout, adults=adults)
 
 
 def scrape_agoda(

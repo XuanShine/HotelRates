@@ -89,6 +89,13 @@ class SnapshotTests(unittest.TestCase):
         history.save_my_nights(pd.DataFrame({"prix": [80], "libre": [0], "dispo": [32]}, index=[day(-1)]))
         self.snapshot = data.read_snapshot(fresh=True)
 
+    def test_competitors_and_market_agree_when_two_sites_answered(self):
+        history.save_competitor_price(day(1), "LaPoste", 50, "xotelo")
+        history.save_competitor_price(day(1), "LaPoste", 40, "agoda")
+        snapshot = data.read_snapshot(fresh=True)
+        self.assertEqual(snapshot.competitors.loc[day(1), "LaPoste"], 40)
+        self.assertEqual(snapshot.market.loc[day(1), "LaPoste"], 40)
+
     def test_only_coming_nights_are_shown(self):
         self.assertEqual(self.snapshot.nights.index[0], TODAY)
         tonight = self.snapshot.nights.iloc[0]
@@ -131,10 +138,10 @@ class SnapshotTests(unittest.TestCase):
         self.assertEqual(self.snapshot.nights.loc[day(3), "rule"], "non")
 
     def test_database_readings_are_shown(self):
-        history.save_competitor_price(day(0), "LaPoste", 77, "agoda")
+        history.save_competitor_price(day(0), "LaPoste", 50, "agoda")
         history.save_competitor_price(day(0), "Casabella", None, "xotelo")
         snapshot = data.read_snapshot(fresh=True)
-        self.assertEqual(snapshot.competitors.loc[day(0), "LaPoste"], 77)
+        self.assertEqual(snapshot.competitors.loc[day(0), "LaPoste"], 50)
         self.assertTrue(pd.isna(snapshot.competitors.loc[day(0), "Casabella"]))
 
     def test_copy_at_midnight_does_not_override_sent_price(self):

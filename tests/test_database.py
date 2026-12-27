@@ -44,7 +44,7 @@ class HotelsTests(unittest.TestCase):
         self.assertEqual(logs, [])
         self.assertEqual(list(history.db_path().parent.glob("hotelrates-avant-*.db")), [])
         with closing(sqlite3.connect(history.db_path())) as db:
-            self.assertEqual(db.execute("PRAGMA user_version").fetchone(), (1,))
+            self.assertEqual(db.execute("PRAGMA user_version").fetchone(), (2,))
         self.assertEqual(history.summary()["count"], 0)
         history.save_competitor_price("2027-05-12", "LaPoste", 75, "xotelo")
         history.save_competitor_price("2027-05-13", "LaPoste", 80, "xotelo")
@@ -107,13 +107,13 @@ class HotelsTests(unittest.TestCase):
         self.assertIn(("EspritDAzur", "g187234-d197206"), [call.args[:2] for call in fetch.call_args_list])
 
     def test_the_own_site_of_a_hotel_comes_first(self):
-        with database.open_session() as session:
-            session.get(Hotel, "casabella").direct = "scrape_casabella"
-        self.assertEqual(database.find_hotel("Casabella").direct, "scrape_casabella")
+        self.assertEqual(database.find_hotel("Casabella").direct, "scrape_reservit:233/477513")
         self.assertIsNone(database.find_hotel("Inconnu"))
-        with patch.object(veille_competitive, "_direct_price", return_value=90) as direct:
+        with (
+            patch.object(veille_competitive, "_read_direct", return_value=90),
+            patch.object(veille_competitive, "_xotelo_price", return_value=95),
+        ):
             self.assertEqual(veille_competitive.fetch_price("Casabella", "g666506-d6869362", None), (90, "direct"))
-        direct.assert_called_once_with("scrape_casabella", None)
 
     def test_migration_adds_ville_and_minutes_adultes_to_an_existing_database(self):
         # Exact schema of commit 7e4d907 (before ville and minutes_adultes existed).
@@ -357,7 +357,7 @@ class HotelsTests(unittest.TestCase):
 
         query = "SELECT source, adulte, prix FROM prixhotel ORDER BY releve_le, adulte"
         with closing(sqlite3.connect(history.db_path())) as db:
-            self.assertEqual(db.execute("PRAGMA user_version").fetchone(), (1,))
+            self.assertEqual(db.execute("PRAGMA user_version").fetchone(), (2,))
             self.assertEqual(db.execute(query).fetchall(), [
                 ("xotelo", 2, 83.0),
                 ("xotelo", 3, None),
@@ -749,6 +749,36 @@ class ChoiceMigrationTests(unittest.TestCase):
         self.assertEqual(database.read_choices()[coming].maj, "15")
         with closing(sqlite3.connect(history.db_path())) as db:
             self.assertEqual(db.execute("SELECT COUNT(*) FROM choixnuit").fetchone(), (1,))
+
+    def test_official_sites_are_filled_once_without_changing_prices(self):
+        database.fill_database()
+        history.save_competitor_price("2027-05-12", "LaPoste", 75, "xotelo")
+        with closing(sqlite3.connect(history.db_path())) as db:
+            db.execute("UPDATE hotel SET direct = NULL")
+            db.execute("UPDATE hotel SET direct = 'scrape_casabella' WHERE id = 'casabella'")
+            db.execute("UPDATE hotel SET direct = 'keep-me' WHERE id = 'bellaudiere'")
+            db.execute("PRAGMA user_version = 1")
+            db.commit()
+        database.fill_database()
+        hotels = {hotel.id: hotel.direct for hotel in database.read_hotels()}
+        self.assertEqual(hotels["casabella"], "scrape_reservit:233/477513")
+        self.assertEqual(hotels["bellaudiere"], "keep-me")
+        self.assertEqual(hotels["ibismouans"], "scrape_accor:6866")
+        self.assertIsNone(hotels["laposte"])
+        with closing(sqlite3.connect(history.db_path())) as db:
+            self.assertEqual(db.execute("PRAGMA user_version").fetchone(), (2,))
+            self.assertEqual(db.execute("SELECT prix FROM prixhotel").fetchone(), (75.0,))
+            db.execute("UPDATE hotel SET direct = NULL WHERE id = 'casabella'")
+            db.commit()
+        database.fill_database()
+        self.assertIsNone(database.find_hotel("Casabella").direct)
+
+    def test_a_new_database_already_has_official_sites(self):
+        database.fill_database()
+        self.assertEqual(database.find_hotel("Casabella").direct, "scrape_reservit:233/477513")
+        self.assertEqual(database.find_hotel("EspritDAzur").direct, "scrape_siteminder:HotelEspritdAzurdirect/15760")
+        with closing(sqlite3.connect(history.db_path())) as db:
+            self.assertEqual(db.execute("PRAGMA user_version").fetchone(), (2,))
 
     def test_read_choices_raises_when_the_database_is_broken(self):
         history.db_path().write_bytes(b"ceci n'est pas une base SQLite" * 100)

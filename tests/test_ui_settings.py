@@ -54,6 +54,7 @@ class SettingsPagesTests(unittest.TestCase):
         hotel = self.hotels()["bellaudiere"]
         self.assertEqual((hotel.ville, hotel.etoiles, hotel.chambres, hotel.note_booking, hotel.concurrent), ("Grasse Centre", 0, None, 8.5, False))
         self.assertEqual((hotel.short, hotel.name, hotel.url_expedia), ("Bellaudiere", "Hotel Bellaudiere", None))
+        self.assertEqual(hotel.direct, "scrape_reservit:233/2381")
         self.assertNotIn("Bellaudiere", database.competitors())
 
     def test_my_hotel_is_changed(self):

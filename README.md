@@ -3,7 +3,7 @@
 HotelRates relève les prix des hôtels concurrents, calcule le prix de chaque nuit selon le remplissage, et l'envoie à WuBook.
 
 - **L'automate** (`run.py`) travaille seul : relevés, calcul et envoi, toutes les 10 minutes par défaut.
-- **L'interface** (`run_ui.py`) montre les prix, leur historique et l'état de l'automate. Elle sert aussi à choisir la règle d'une nuit, les hôtels suivis et les réglages de l'automate.
+- **L'interface** (`run_ui.py`) montre les prix, leur historique et l'état de l'automate. Elle sert aussi à choisir la règle d'une nuit, les hôtels suivis et les réglages de l'automate, et à relever des prix tout de suite (page « Récupérer les prix »).
 
 ## Démarrer avec Docker
 
@@ -101,12 +101,16 @@ Page `/dashboard-3` : les mêmes informations que le Dashboard, en dessin. Chaqu
 
 Cliquer sur une nuit affiche son détail à droite (en bas sur téléphone) : occupation, règle, et prix de chaque hôtel pour 1 à 4 personnes. Un prix aberrant n'est pas dessiné ; une absence d'offre s'écrit `–`.
 
+## Récupérer les prix
+
+Page `/recuperer` : choisir des nuits, des hôtels, un ou plusieurs nombres d'adultes et les méthodes (site de l'hôtel, Xotelo, Agoda, Trip.com), puis lancer un relevé. « Scripts en parallèle » est le nombre de relevés menés en même temps ; chaque script attend le délai indiqué entre deux de ses relevés. Pour chaque prix, une méthode est tirée au sort parmi celles choisies ; si elle échoue ou ne trouve rien, une autre est essayée, jamais deux fois la même. Le site de l'hôtel n'est lu que pour les hôtels qui en ont un. Un `–` n'est enregistré que si Xotelo ou le site de l'hôtel dit qu'il n'y a plus de chambre. Quand plusieurs sites ont répondu en moins de 24 heures, les pages et le calcul gardent le moins cher. Au-delà, une flèche du Dashboard peut venir d'un simple changement de site. Après 10 échecs de suite, le relevé s'arrête tout seul. Fermer la page ne l'arrête pas ; relancer l'interface si. Les prix déjà trouvés restent dans l'historique. Ceux des concurrents pour 2 adultes comptent dans le prochain calcul de mes prix.
+
 ## Paramètres
 
 Le menu « Paramètres » de l'interface a quatre pages. L'automate en tient compte sans redémarrage.
 
 - **Mon hôtel** : nom, ville, étoiles, chambres, notes Booking et Google. Le nombre de chambres sert à calculer le taux d'occupation, donc mes prix.
-- **Liste des hôtels** : ajouter, modifier ou retirer un hôtel (nom, ville, TripAdvisor…). Les prix d'un concurrent comptent dans le calcul des miens ; ceux des autres, comme Esprit d'Azur, sont seulement relevés. Un hôtel retiré garde son historique. Les prix sont d'abord relevés sur Xotelo, puis sur Agoda et Trip.com, où l'hôtel est cherché par son nom et sa ville. Sur Xotelo, seuls comptent Booking, Expedia, Hotels.com, Agoda, Trip.com et les sites officiels (liste `KEPT_SITES` de `scraper/xotelo.py`). Xotelo donne des prix hors taxes : l'automate y ajoute la TVA (10 %), sans la taxe de séjour.
+- **Liste des hôtels** : ajouter, modifier ou retirer un hôtel (nom, ville, TripAdvisor…). Les prix d'un concurrent comptent dans le calcul des miens ; ceux des autres, comme Esprit d'Azur, sont seulement relevés. Un hôtel retiré garde son historique. L'automate lit le site de l'hôtel s'il en a un, et Xotelo, puis garde le moins cher des deux. S'il n'a toujours pas de prix, il cherche sur Agoda puis Trip.com, par le nom et la ville. Tous ces prix sont en euros, TVA comprise, sans taxe de séjour. Sur Xotelo, seuls comptent Booking, Expedia, Hotels.com, Agoda, Trip.com et les sites officiels (liste `KEPT_SITES` de `scraper/xotelo.py`).
 - **Synchro WuBook** : télécharger les types de chambres depuis WuBook (en lecture seule) et choisir pour chacun le champ « Synchro adulte » (1 à 4). Ce choix sert uniquement à lire mon prix en vente dans WuBook (affiché dans le Dashboard) ; rien n'y est envoyé.
 - **Autres paramètres** : nombre de nuits suivies, nuits à vendre, fréquence des relevés et du calcul, heure du relevé de ce soir, prix minimum et maximum.
 
@@ -114,7 +118,7 @@ L'automate remplit la base à son premier démarrage, avec les valeurs de `src/h
 
 ### Modifier la base en Python
 
-Les champs sont décrits dans `src/hotelrates/models.py` (SQLModel). L'un d'eux n'est pas dans l'interface : `direct`, le module de `scraper/` qui lit le site d'un hôtel. Dans le conteneur :
+Les champs sont décrits dans `src/hotelrates/models.py` (SQLModel). L'un d'eux n'est pas dans l'interface : `direct`, le module de `scraper/` et l'identifiant de l'hôtel sur son site. Dans le conteneur :
 
 ```
 docker compose exec hotelrates python
@@ -124,7 +128,7 @@ docker compose exec hotelrates python
 from hotelrates.database import Hotel, open_session
 
 with open_session() as session:
-    session.get(Hotel, "casabella").direct = "scrape_casabella"
+    session.get(Hotel, "casabella").direct = "scrape_reservit:233/477513"
 ```
 
 Tout est enregistré à la fin du bloc `with`, ou rien en cas d'erreur.
@@ -159,8 +163,8 @@ Passer ensuite l'en-tête `Authorization: Bearer <API_TOKEN>` (le jeton n'ouvre 
 
 | Route | Rôle |
 |---|---|
-| `GET /api/prix` | Relevés de prix (`nuit_min`, `nuit_max`, `hotel`, `adulte`, `source`, `releve_min`, `offre`, `limite`, `decalage`) |
-| `GET /api/prix/derniers` | Dernier relevé connu par nuit, hôtel et nombre d'adultes (`nuit_min` vaut aujourd'hui par défaut ; mêmes filtres sauf `releve_min`, `limite`, `decalage`) |
+| `GET /api/prix` | Relevés de prix bruts, tels qu'enregistrés (`nuit_min`, `nuit_max`, `hotel`, `adulte`, `source`, `releve_min`, `offre`, `limite`, `decalage`) |
+| `GET /api/prix/derniers` | Dernier relevé brut par nuit, hôtel et nombre d'adultes (`nuit_min` vaut aujourd'hui par défaut ; mêmes filtres sauf `releve_min`, `limite`, `decalage`) |
 | `POST /api/prix` | Ajoute de 1 à 1 000 relevés (`prix` à `null` indique une absence d'offre, hôtel complet ou fermé ; les sources `wubook` et `wubook-lu` sont réservées à l'automate). Le prix d'un concurrent pour 2 adultes compte dans le calcul de mes prix |
 | `GET /api/hotels` | Liste des hôtels configurés |
 | `GET /api/chambres` | Types de chambres WuBook du dernier téléchargement (sans appeler WuBook) |
@@ -191,7 +195,7 @@ L'interface enregistre la règle dans la base :
 
 ### Prix manquants des concurrents
 
-Le calcul d'une nuit retient le dernier relevé **avec un prix** de chaque concurrent. Si le tout dernier relevé est sans offre, ce prix ne compte que s'il a moins de 14 jours. Un prix aberrant est écarté. Une suite d'au plus 3 nuits sans prix reprend le prix de la nuit voisine ; une suite plus longue reste vide. Une nuit qui a moins de 3 prix (ou moins que le nombre de concurrents s'il y en a moins de 3) n'est pas calculée : le prix en place reste.
+Le calcul d'une nuit part du dernier relevé de chaque concurrent. Si d'autres sites ont répondu dans les 24 heures qui le précèdent, le moins cher compte. S'ils sont tous sans offre, le dernier prix connu ne compte que s'il a moins de 14 jours. Un prix aberrant est écarté. Une suite d'au plus 3 nuits sans prix reprend le prix de la nuit voisine ; une suite plus longue reste vide. Une nuit qui a moins de 3 prix (ou moins que le nombre de concurrents s'il y en a moins de 3) n'est pas calculée : le prix en place reste.
 
 ## Fichiers de configuration
 

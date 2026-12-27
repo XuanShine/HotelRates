@@ -14,7 +14,10 @@ from nicegui import app, ui
 
 from .. import api
 from ..database import fill_database
-from . import analysis_page, auth, automation_page, dashboard_page, events_page, history_page, prices_page, settings_page, strips_page, theme
+from . import (
+    analysis_page, auth, automation_page, dashboard_page, events_page, fetch_page, history_page, prices_page,
+    settings_page, strips_page, theme,
+)
 
 
 def main():
@@ -31,6 +34,7 @@ def main():
     ui.page("/dashboard-3")(strips_page.page)
     ui.page("/prix")(prices_page.page)
     ui.page("/historique")(history_page.page)
+    ui.page("/recuperer")(fetch_page.page)
     ui.page("/evenements")(events_page.page)
     ui.page("/automate")(automation_page.page)
     ui.page("/parametres/hotel")(settings_page.my_hotel_page)

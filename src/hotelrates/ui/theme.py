@@ -25,6 +25,7 @@ PAGES = {
     "/dashboard-3": ("Dashboard 3", "linear_scale"),
     "/prix": ("Prix", "sell"),
     "/historique": ("Historique", "show_chart"),
+    "/recuperer": ("Récupérer les prix", "cloud_download"),
     "/evenements": ("Événements", "event"),
     "/automate": ("Automate", "smart_toy"),
 }
@@ -65,13 +66,9 @@ body { font-family: "Inter", "Segoe UI", system-ui, sans-serif; font-size: 14px;
          font-size: 12px; font-weight: 500; }
 .delta.up { color: #276749; }
 .delta.down { color: #c53030; }
-@media (max-width: 1599px) {
+@media (max-width: 1919px) {
   nav .nav { padding: 6px 8px; }
   nav .nav .q-icon { display: none; }
-}
-@media (min-width: 1280px) and (max-width: 1359px) {
-  nav .nav { padding-inline: 5px; }
-  header.q-header { column-gap: 8px; }
 }
 @media (max-width: 639px) {
   nav .nav { padding: 6px 5px; font-size: 13px; }
@@ -148,7 +145,7 @@ def frame(path, wide=False):
         with ui.row().classes("items-center gap-2 no-wrap"):
             ui.label("HotelRates").classes("text-base font-bold text-primary")
             ui.label(my_hotel().name).classes("muted")
-        with ui.element("nav").classes("flex flex-wrap gap-1 max-xl:order-2 max-xl:w-full"):
+        with ui.element("nav").classes("flex flex-wrap gap-1 max-[1600px]:order-2 max-[1600px]:w-full"):
             _links(PAGES, path)
             _menu("Paramètres", "settings", SETTINGS_PAGES, path)
         ui.space()

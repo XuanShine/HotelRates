@@ -56,7 +56,7 @@ _PLACES: dict[tuple[str | None, str], dict] = {}
 class HotelPrice:
     name: str
     area: str
-    price_eur: float  # taxes et frais inclus
+    price_eur: float  # prix affiché ; hotel_price retire ensuite la taxe de séjour
 
 
 def parse_args() -> argparse.Namespace:
@@ -238,12 +238,69 @@ def _browser_page():
             browser.close()
 
 
+def _find_key(value, key):
+    if isinstance(value, dict):
+        if key in value:
+            return value[key]
+        for item in value.values():
+            found = _find_key(item, key)
+            if found is not None:
+                return found
+    elif isinstance(value, list):
+        for item in value:
+            found = _find_key(item, key)
+            if found is not None:
+                return found
+    return None
+
+
+def _prices_without_city_tax(html):
+    """{nom: (total, prix sans taxe de séjour)} lu dans le HTML de la page."""
+    chunks = re.findall(r'self\.__next_f\.push\(\[1,"(.*?)"\]\)</script>', html, re.S)
+    texts = []
+    for chunk in chunks:
+        try:
+            texts.append(json.loads(f'"{chunk}"'))
+        except json.JSONDecodeError:
+            continue
+    blob = "".join(texts)
+    payload = None
+    for line in blob.splitlines():
+        if "priceInfoLayer" not in line:
+            continue
+        _, _, raw = line.partition(":")
+        try:
+            payload = json.loads(raw)
+        except json.JSONDecodeError:
+            continue
+        break
+    hotels = _find_key(payload, "hotelList") if payload is not None else None
+    prices = {}
+    for hotel in hotels or []:
+        name = (((hotel.get("hotelInfo") or {}).get("nameInfo") or {}).get("name"))
+        rooms = hotel.get("roomInfo") or []
+        layer = (rooms[0].get("priceInfoLayer") if rooms else None) or {}
+        total = parse_euros((((layer.get("total") or {}).get("content")) or ""))
+        if not name or total is None:
+            continue
+        taxes = [
+            parse_euros(item.get("content") or "")
+            for item in ((layer.get("payAtHotel") or {}).get("items") or [])
+            if "taxe de séjour" in (item.get("title") or "").lower()
+        ]
+        if None in taxes:  # montant illisible : pas de prix plutôt qu'un prix avec la taxe
+            continue
+        prices[name] = (total, round(total - sum(taxes), 2))
+    return prices
+
+
 def hotel_price(
     name: str,
     ville: str,
     checkin: date,
     checkout: date | None = None,
     timeout: float = 20,
+    adults: int = 2,
 ) -> HotelPrice | None:
     """Prix Trip.com d'un hôtel pour une nuit, ou None s'il est absent ou complet."""
     if checkout is None:
@@ -256,14 +313,24 @@ def hotel_price(
                 return None
             _PLACES[(name, ville)] = place
 
-        url = f"{TRIP_SEARCH_URL}?{urlencode(build_params(place, checkin, checkout))}"
+        url = f"{TRIP_SEARCH_URL}?{urlencode(build_params(place, checkin, checkout, adults=adults))}"
         page.goto(url, wait_until="domcontentloaded", timeout=45000)
         try:
             page.wait_for_selector(".list-item .room-price .sale", timeout=timeout * 1000)
         except PlaywrightTimeoutError:
             return None
         page.wait_for_timeout(1500)
-        return best_match(extract_cards(page), name, ville)
+        card = best_match(extract_cards(page), name, ville)
+        if card is None:
+            return None
+        details = _prices_without_city_tax(page.content())
+        if card.name not in details:
+            raise RuntimeError("Détail des prix Trip.com absent")
+        total, price = details[card.name]
+        if abs(total - card.price_eur) > 1:
+            raise RuntimeError("Détail des prix Trip.com incohérent")
+        card.price_eur = price
+        return card
 
 
 def scrape_trip(

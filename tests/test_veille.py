@@ -102,6 +102,7 @@ class ReadingTests(unittest.TestCase):
 class SourceTests(unittest.TestCase):
     def setUp(self):
         self.enterContext(data_folder())
+        self.enterContext(patch.object(veille_competitive, "_read_direct", return_value=0))
 
     def test_an_absurd_price_falls_back_to_the_next_source(self):
         with (
@@ -160,8 +161,8 @@ class SourceTests(unittest.TestCase):
             patch.object(scrape_trip, "hotel_price", return_value=scrape_trip.HotelPrice("Hôtel de La Poste", "", 79)) as trip,
         ):
             self.assertEqual(veille_competitive.fetch_price("LaPoste", "g1380878-d2184159", day), (79, "trip"))
-        agoda.assert_called_once_with("Hotel de la Poste", "Peymeinade", day, headless=True)
-        trip.assert_called_once_with("Hotel de la Poste", "Peymeinade", day)
+        agoda.assert_called_once_with("Hotel de la Poste", "Peymeinade", day, headless=True, adults=2)
+        trip.assert_called_once_with("Hotel de la Poste", "Peymeinade", day, adults=2)
 
     def test_added_hotel_with_ville_is_searched_on_agoda(self):
         day = veille_competitive.date(2027, 5, 12)
@@ -173,7 +174,7 @@ class SourceTests(unittest.TestCase):
             patch.object(scrape_trip, "hotel_price") as trip,
         ):
             self.assertEqual(veille_competitive.fetch_price("Mimosas", "g187224-d1", day), (88, "agoda"))
-        agoda.assert_called_once_with("Hôtel des Mimosas", "Grasse", day, headless=True)
+        agoda.assert_called_once_with("Hôtel des Mimosas", "Grasse", day, headless=True, adults=2)
         trip.assert_not_called()
 
     def test_hotel_without_ville_skips_agoda_and_trip(self):
@@ -339,6 +340,175 @@ class SourceTests(unittest.TestCase):
         # Next night (day+1) was picked and nothing was saved for it.
         next_night = chosen_night + veille_competitive.pd.Timedelta(days=1)
         self.assertTrue(history.latest_prices(next_night, next_night, adults=1, sent=False).empty)
+
+    def hotel(self, short="LaPoste"):
+        database.fill_database()
+        return next(row for row in database.read_hotels() if row.short == short)
+
+    def test_fetch_reading_follows_the_drawn_order(self):
+        hotel = self.hotel()
+        day = pd.Timestamp("2027-05-12")
+        seen = []
+
+        def reader(name, price):
+            def read(hotel, night, adults):
+                seen.append((name, adults))
+                return price
+            return read
+
+        with (
+            patch.dict(veille_competitive.METHODS, {
+                "xotelo": reader("xotelo", 0), "agoda": reader("agoda", 88), "trip": reader("trip", 70),
+            }),
+            patch.object(veille_competitive.random, "sample", return_value=["trip", "xotelo", "agoda"]),
+        ):
+            self.assertEqual(veille_competitive.fetch_reading(hotel, day, 3), (70, "trip"))
+        self.assertEqual(seen, [("trip", 3)])
+
+    def test_fetch_reading_tries_the_next_method_after_an_error_or_a_missing_price(self):
+        hotel = self.hotel()
+        day = pd.Timestamp("2027-05-12")
+        calls = []
+
+        def xotelo_read(hotel, night, adults):
+            calls.append("xotelo")
+            raise ConnectionError("coupure")
+
+        def agoda_read(hotel, night, adults):
+            calls.append("agoda")
+            return 0
+
+        def trip_read(hotel, night, adults):
+            calls.append("trip")
+            return 91
+
+        with (
+            patch.dict(veille_competitive.METHODS, {"xotelo": xotelo_read, "agoda": agoda_read, "trip": trip_read}),
+            patch.object(veille_competitive.random, "sample", return_value=["xotelo", "agoda", "trip"]),
+            captured_logs(),
+        ):
+            self.assertEqual(veille_competitive.fetch_reading(hotel, day), (91, "trip"))
+        self.assertEqual(calls, ["xotelo", "agoda", "trip"])
+
+    def test_fetch_reading_never_tries_the_same_method_twice_and_only_chosen_ones(self):
+        hotel = self.hotel()
+        calls = []
+
+        def reader(name):
+            def read(hotel, night, adults):
+                calls.append(name)
+                return 0
+            return read
+
+        with (
+            patch.dict(veille_competitive.METHODS, {
+                "xotelo": reader("xotelo"), "agoda": reader("agoda"), "trip": reader("trip"),
+            }),
+            patch.object(veille_competitive.random, "sample", side_effect=lambda items, n: list(items)),
+        ):
+            self.assertEqual(veille_competitive.fetch_reading(hotel, pd.Timestamp("2027-05-12"), methods=("agoda", "trip")), (0, None))
+        self.assertEqual(calls, ["agoda", "trip"])
+
+    def test_fetch_reading_keeps_a_xotelo_night_without_offer(self):
+        hotel = self.hotel()
+        with patch.dict(veille_competitive.METHODS, {
+            "xotelo": lambda hotel, night, adults: None,
+            "agoda": lambda hotel, night, adults: 0,
+            "trip": lambda hotel, night, adults: 0,
+        }):
+            self.assertEqual(veille_competitive.fetch_reading(hotel, pd.Timestamp("2027-05-12")), (None, "xotelo"))
+
+    def test_fetch_reading_raises_when_no_method_answers(self):
+        hotel = self.hotel()
+
+        def fail(hotel, night, adults):
+            raise ConnectionError("coupure")
+
+        with patch.dict(veille_competitive.METHODS, {"xotelo": fail, "agoda": fail}), captured_logs():
+            with self.assertRaises(veille_competitive.NoAnswer):
+                veille_competitive.fetch_reading(hotel, pd.Timestamp("2027-05-12"), methods=("xotelo", "agoda"))
+
+    def test_fetch_reading_passes_adults_and_skips_agoda_without_a_city(self):
+        hotel = self.hotel()
+        day = pd.Timestamp("2027-05-12")
+        with patch.object(xotelo, "lowest_price", return_value=101) as lowest:
+            self.assertEqual(veille_competitive.fetch_reading(hotel, day, 4, methods=("xotelo",)), (101, "xotelo"))
+        lowest.assert_called_once_with(hotel.id_tripadvisor, day, 4)
+
+        bare = Hotel(id="f1", name="F1", short="F1", id_tripadvisor="g1-d9")
+        with patch.object(scrape_agoda, "hotel_price") as agoda:
+            self.assertEqual(veille_competitive._read_agoda(bare, day, 3), 0)
+        agoda.assert_not_called()
+
+    def test_fetch_price_still_tries_xotelo_then_agoda_then_trip(self):
+        day = veille_competitive.date(2027, 5, 12)
+        order = []
+        with (
+            patch.object(xotelo, "lowest_price", side_effect=lambda *args, **kwargs: order.append("xotelo") or None),
+            patch.object(veille_competitive, "_agoda_price", side_effect=lambda *args: order.append("agoda") or 0),
+            patch.object(veille_competitive, "_trip_price", side_effect=lambda *args: order.append("trip") or 77),
+        ):
+            self.assertEqual(veille_competitive.fetch_price("LaPoste", "g1380878-d2184159", day), (77, "trip"))
+        self.assertEqual(order, ["xotelo", "agoda", "trip"])
+
+    def test_plausible_price_rounds_half_up(self):
+        self.assertEqual(veille_competitive._plausible_price(85.5), 86)
+        self.assertEqual(veille_competitive._plausible_price(85.4), 85)
+
+    def test_fetch_price_keeps_the_cheaper_of_the_official_site_and_xotelo(self):
+        day = veille_competitive.date(2027, 5, 12)
+        with (
+            patch.object(veille_competitive, "_read_direct", return_value=70),
+            patch.object(veille_competitive, "_xotelo_price", return_value=90),
+        ):
+            self.assertEqual(veille_competitive.fetch_price("Casabella", "g666506-d6869362", day), (70, "direct"))
+        with (
+            patch.object(veille_competitive, "_read_direct", return_value=95),
+            patch.object(veille_competitive, "_xotelo_price", return_value=80),
+        ):
+            self.assertEqual(veille_competitive.fetch_price("Casabella", "g666506-d6869362", day), (80, "xotelo"))
+
+    def test_fetch_price_falls_back_when_the_official_site_fails(self):
+        day = veille_competitive.date(2027, 5, 12)
+        with (
+            patch.object(veille_competitive, "_read_direct", side_effect=RuntimeError("coupure")),
+            patch.object(veille_competitive, "_xotelo_price", return_value=88),
+            captured_logs(),
+        ):
+            self.assertEqual(veille_competitive.fetch_price("Casabella", "g666506-d6869362", day), (88, "xotelo"))
+
+    def test_fetch_price_reports_no_offer_from_xotelo_then_the_official_site(self):
+        day = veille_competitive.date(2027, 5, 12)
+        with (
+            patch.object(veille_competitive, "_read_direct", return_value=None),
+            patch.object(veille_competitive, "_xotelo_price", return_value=None),
+            patch.object(veille_competitive, "_agoda_price", return_value=0),
+            patch.object(veille_competitive, "_trip_price", return_value=0),
+        ):
+            self.assertEqual(veille_competitive.fetch_price("Casabella", "g666506-d6869362", day), (None, "xotelo"))
+        with (
+            patch.object(veille_competitive, "_read_direct", return_value=None),
+            patch.object(veille_competitive, "_xotelo_price", return_value=0),
+            patch.object(veille_competitive, "_agoda_price", return_value=0),
+            patch.object(veille_competitive, "_trip_price", return_value=0),
+        ):
+            self.assertEqual(veille_competitive.fetch_price("Casabella", "g666506-d6869362", day), (None, "direct"))
+        with (
+            patch.object(veille_competitive, "_read_direct", return_value=0),
+            patch.object(veille_competitive, "_xotelo_price", return_value=0),
+            patch.object(veille_competitive, "_agoda_price", return_value=0),
+            patch.object(veille_competitive, "_trip_price", return_value=0),
+        ):
+            self.assertEqual(veille_competitive.fetch_price("Casabella", "g666506-d6869362", day), (0, None))
+
+    def test_fetch_reading_can_use_the_official_site(self):
+        database.fill_database()
+        hotel = next(row for row in database.read_hotels() if row.short == "Casabella")
+        with (
+            patch.dict(veille_competitive.METHODS, {"direct": lambda hotel, night, adults: 77}),
+            patch.object(veille_competitive.random, "sample", return_value=["direct"]),
+        ):
+            self.assertEqual(veille_competitive.fetch_reading(hotel, pd.Timestamp("2027-05-12"), 2, methods=("direct",)), (77, "direct"))
 
     def test_trip_amounts(self):
         amounts = {"177 €": 177, "1\u202f234 €": 1234, "89,50\xa0€": 89.5, "1.234 €": None, "Complet": None, "": None}

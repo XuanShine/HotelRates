@@ -11,7 +11,7 @@ from playwright.sync_api import TimeoutError as PlaywrightTimeoutError
 
 sys.path[:0] = [str(Path(__file__).resolve().parents[1] / "src")]
 
-from hotelrates.scraper import scrape_agoda, scrape_kayak, scrape_trip
+from hotelrates.scraper import scrape_accor, scrape_agoda, scrape_kayak, scrape_reservit, scrape_siteminder, scrape_trip
 
 
 def _fake_response(payload):
@@ -90,6 +90,25 @@ class AgodaTests(unittest.TestCase):
             self.assertEqual(scrape_agoda.find_city("Nice"), 5277)
             self.assertEqual(scrape_agoda.find_city("Nice"), 5277)
         self.assertEqual(get.call_count, 2)
+
+    def test_hotel_price_passes_adults(self):
+        seen = {}
+
+        @contextmanager
+        def fake_browser(headless=True):
+            yield None
+
+        def fake_price(page, name, ville, checkin, checkout, adults=2, rooms=1):
+            seen["adults"] = adults
+            return scrape_agoda.HotelPrice(name, ville, 80)
+
+        with (
+            patch.object(scrape_agoda, "find_city", return_value=10550),
+            patch.object(scrape_agoda, "_browser_page", fake_browser),
+            patch.object(scrape_agoda, "_price_on_page", side_effect=fake_price),
+        ):
+            scrape_agoda.hotel_price("Hotel X", "Grasse", date(2026, 7, 31), adults=3)
+        self.assertEqual(seen["adults"], 3)
 
     def test_hotel_price_raises_on_unknown_city(self):
         with patch.object(scrape_agoda.requests, "get", side_effect=self._fake_get):
@@ -220,6 +239,23 @@ class TripTests(unittest.TestCase):
         self.assertEqual(params["searchValue"], "19|48275*19*48275")
         self.assertEqual((params["cityId"], params["cityName"]), ("48275", "Peymeinade"))
 
+    def test_hotel_price_passes_adults(self):
+        fake_page = MagicMock()
+        fake_page.wait_for_selector.side_effect = PlaywrightTimeoutError("timeout")
+
+        @contextmanager
+        def fake_browser():
+            yield fake_page
+
+        place = {"type": "H", "id": 1, "name": "Hotel X", "ville": "Grasse", "cityId": 10550, "provinceId": 1, "countryId": 31}
+        with (
+            patch.object(scrape_trip, "_browser_page", fake_browser),
+            patch.object(scrape_trip, "build_params", wraps=scrape_trip.build_params) as build,
+        ):
+            scrape_trip._PLACES[("Hotel X", "Grasse")] = place
+            self.assertIsNone(scrape_trip.hotel_price("Hotel X", "Grasse", date(2026, 7, 31), adults=1))
+        self.assertEqual(build.call_args.kwargs["adults"], 1)
+
     def test_hotel_price_returns_none_without_opening_results_when_hotel_missing(self):
         fake_page = MagicMock()
 
@@ -324,6 +360,126 @@ class KayakTests(unittest.TestCase):
             scrape_kayak.build_search_url("Peymeinade,France-c89267", date(2026, 7, 31), date(2026, 8, 1), 2),
             "https://www.kayak.fr/hotels/Peymeinade,France-c89267/2026-07-31/2026-08-01/2adults;map?sort=rank_a",
         )
+
+
+def _http(payload, status=200):
+    response = MagicMock()
+    response.status_code = status
+    response.json.return_value = payload
+    response.raise_for_status.side_effect = None if status == 200 else Exception(f"HTTP {status}")
+    if status != 200:
+        response.raise_for_status.side_effect = httpx_error(status)
+    return response
+
+
+def httpx_error(status):
+    error = Exception(f"HTTP {status}")
+    return error
+
+
+class OfficialSiteTests(unittest.TestCase):
+    def test_reservit_price_unavailable_and_http_error(self):
+        night = date(2027, 2, 5)
+        with patch.object(scrape_reservit.httpx, "get", return_value=_http({"bestPrice_unFormatted": 85.5})) as get:
+            self.assertEqual(scrape_reservit.lowest_price("233/477513", night, 3), 85.5)
+        self.assertEqual(get.call_args.kwargs["params"]["roomAge1"], "40,40,40")
+        with patch.object(scrape_reservit.httpx, "get", return_value=_http({"bestPrice_unFormatted": -1.0})):
+            self.assertIsNone(scrape_reservit.lowest_price("233/477513", night))
+        failing = _http({}, 500)
+        failing.raise_for_status.side_effect = RuntimeError("HTTP 500")
+        with patch.object(scrape_reservit.httpx, "get", return_value=failing):
+            with self.assertRaises(RuntimeError):
+                scrape_reservit.lowest_price("233/477513", night)
+
+    def test_siteminder_keeps_rooms_large_enough_and_checks_the_night(self):
+        scrape_siteminder._capacities.clear()
+        night = date(2027, 2, 5)
+        rooms = {"data": {"roomTypes": [{"uuid": "109426", "maxOccupancy": 2}, {"uuid": "big", "maxOccupancy": 3}]}}
+        quotes = {"data": {"quoteSets": [{
+            "roomTypeId": "109426", "available": 11,
+            "quotes": [{"available": 11, "errors": [], "breakdown": [{"date": "2027-02-05"}],
+                        "summary": {"extraAdults": {"amount": 0}, "price": {"gross": 45.9}}}],
+        }, {
+            "roomTypeId": "big", "available": 2,
+            "quotes": [{"available": 2, "errors": [], "breakdown": [{"date": "2027-02-05"}],
+                        "summary": {"extraAdults": {"amount": 10}, "price": {"gross": 70}}}],
+        }]}}
+
+        def fake_get(url, params=None, **kwargs):
+            payload = rooms if params["operationName"] == "roomTypes" else quotes
+            return _http(payload)
+
+        with patch.object(scrape_siteminder.httpx, "get", side_effect=fake_get):
+            self.assertEqual(scrape_siteminder.lowest_price("HotelEspritdAzurdirect/15760", night, 2), 45.9)
+            self.assertEqual(scrape_siteminder.lowest_price("HotelEspritdAzurdirect/15760", night, 3), 80.0)
+        quotes["data"]["quoteSets"][1]["quotes"][0]["breakdown"][0]["date"] = "2027-02-06"
+        with patch.object(scrape_siteminder.httpx, "get", side_effect=fake_get):
+            with self.assertRaises(RuntimeError):
+                scrape_siteminder.lowest_price("HotelEspritdAzurdirect/15760", night, 3)
+        with patch.object(scrape_siteminder.httpx, "get", return_value=_http({"errors": [{"message": "no"}]})):
+            with self.assertRaises(RuntimeError):
+                scrape_siteminder._room_caps("x", "2027-02-05", "2027-02-06")
+
+    def test_accor_public_price_without_city_tax(self):
+        night = date(2027, 1, 22)
+        offer = {
+            "dateIn": "2027-01-22", "occupancy": {"adults": 2},
+            "pricing": {
+                "currency": "EUR",
+                "main": {"amount": 55.03, "categories": ["MEMBER_RATE"]},
+                "alternative": {"amount": 57.79, "categories": ["STANDARD"]},
+                "deduction": [{"percent": 5, "type": "MEMBER_RATE"}],
+            },
+        }
+        data = {"hotelOffers": {"offersSelection": {"offers": [offer]}, "availability": {"status": "AVAILABLE"}}}
+        self.assertEqual(scrape_accor._lowest({"dateIn": "2027-01-22"}, data, night, 2), 55.2)
+        with self.assertRaises(RuntimeError):
+            scrape_accor._lowest({"dateIn": "2027-01-21"}, data, night, 2)
+        empty = {"hotelOffers": {"offersSelection": {"offers": []}, "availability": {"status": "UNAVAILABLE"}}}
+        self.assertIsNone(scrape_accor._lowest({"dateIn": "2027-01-22"}, empty, night, 2))
+        bad = {"hotelOffers": {"offersSelection": {"offers": [offer | {"pricing": {"currency": "USD"}}]},
+                               "availability": {"status": "AVAILABLE"}}}
+        with self.assertRaises(RuntimeError):
+            scrape_accor._lowest({"dateIn": "2027-01-22"}, bad, night, 2)
+        with self.assertRaises(RuntimeError):
+            scrape_accor._lowest({"dateIn": "2027-01-22"}, {}, night, 2)
+
+    def test_agoda_prices_without_city_tax(self):
+        payload = {"data": {"citySearch": {"properties": [{
+            "content": {"informationSummary": {"localeName": "Hotel A", "defaultName": "Hotel A", "displayName": "A"}},
+            "pricing": {"offers": [{"roomOffers": [{"room": {"pricing": [{"price": {"perNight": {
+                "exclusive": {"display": 62.4}, "inclusive": {"display": 72.92},
+            }}}]}}]}]},
+        }, {
+            "content": {"informationSummary": {"localeName": "Loueur"}},
+            "pricing": {"offers": [{"roomOffers": [{"room": {"pricing": [{"price": {"perNight": {
+                "exclusive": {"display": 169.92}, "inclusive": {"display": 172.06},
+            }}}]}}]}]},
+        }]}}}
+        prices = scrape_agoda._prices_without_city_tax(payload)
+        self.assertEqual(prices["Hotel A"], 68.64)
+        self.assertEqual(prices["Loueur"], 172.06)
+        self.assertEqual(scrape_agoda._prices_without_city_tax({}), {})
+
+    def test_trip_prices_without_city_tax(self):
+        self.assertEqual(scrape_trip.parse_euros("1 234,50 €"), 1234.50)
+        layer = {
+            "payAtHotel": {"items": [{"title": "Taxe de séjour", "content": "4,02 €"}]},
+            "total": {"content": "72,78 €"},
+        }
+        hotel = {"hotelInfo": {"nameInfo": {"name": "Hotel A"}}, "roomInfo": [{"priceInfoLayer": layer}]}
+        blob = 'xx:' + __import__("json").dumps([{"initListData": {"hotelList": [hotel]}}])
+        html = '<script>self.__next_f.push([1,' + __import__("json").dumps("priceInfoLayer\n" + blob) + '])</script>'
+        # Build a simpler HTML payload the parser can read.
+        text = "meta\n1:" + __import__("json").dumps({"hotelList": [hotel]})
+        html = "<script>self.__next_f.push([1," + __import__("json").dumps(text) + "])</script>"
+        found = scrape_trip._prices_without_city_tax(html)
+        self.assertEqual(found["Hotel A"], (72.78, 68.76))
+        layer["payAtHotel"]["items"] = []
+        text = "1:" + __import__("json").dumps({"hotelList": [hotel]})
+        html = "<script>self.__next_f.push([1," + __import__("json").dumps(text) + "])</script>"
+        self.assertEqual(scrape_trip._prices_without_city_tax(html)["Hotel A"], (72.78, 72.78))
+        self.assertEqual(scrape_trip._prices_without_city_tax("<html></html>"), {})
 
 
 if __name__ == "__main__":
