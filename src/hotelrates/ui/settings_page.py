@@ -36,7 +36,7 @@ def _styled(field, hint=""):
 
 def _hotel_fields(hotel):
     """{champ de models.Hotel: élément}"""
-    return {
+    fields = {
         "name": _styled(ui.input("Nom", value=hotel.name)),
         "ville": _styled(
             ui.input("Ville", value=hotel.ville),
@@ -55,6 +55,12 @@ def _hotel_fields(hotel):
         ),
         "url_expedia": _styled(ui.input("Page Expedia (facultatif)", value=hotel.url_expedia)),
     }
+    if hotel.mon_hotel:
+        fields["url_booking"] = _styled(
+            ui.input("Page Booking", value=hotel.url_booking),
+            "Coller l'adresse de sa page : mes prix y sont lus",
+        )
+    return fields
 
 
 async def _save(button, fields, action, *args):

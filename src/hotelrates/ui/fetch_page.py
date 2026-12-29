@@ -99,6 +99,11 @@ class FetchView:
                 self.hotel_boxes[hotel.short] = ui.checkbox(
                     caption, value=not hotel.mon_hotel, on_change=self._hotels_changed,
                 )
+            self.booking_box = ui.checkbox(
+                f"{self.mine.name} (mes prix sur Booking)",
+                value=bool(self.mine.url_booking),
+                on_change=self._hotels_changed,
+            )
         self.hotels_error = self._error()
         self._hotels_changed()
 
@@ -123,6 +128,7 @@ class FetchView:
         official = [hotel.short for hotel in self.hotels if hotel.direct]
         if official:
             ui.label(f"Site de l'hôtel : seulement pour {', '.join(official)}.").classes("muted")
+        ui.label("Mes prix sur Booking sont toujours lus sur la page de l'hôtel, sans tirage au sort.").classes("muted")
 
     def _speed(self):
         ui.label("Vitesse").classes("font-semibold")
@@ -138,6 +144,7 @@ class FetchView:
             "derniere_nuit": self.last.value,
             "jours": [rank for rank, box in enumerate(self.days) if box.value],
             "hotels": [short for short, box in self.hotel_boxes.items() if box.value],
+            "booking": bool(self.booking_box.value),
             "adultes": [count for count, box in self.adult_boxes.items() if box.value],
             "methodes": [key for key, box in self.method_boxes.items() if box.value],
             "scripts": self.scripts.value,
@@ -148,14 +155,17 @@ class FetchView:
         if self.ready:
             self.summary.text = fetch.describe(self.form())
 
+    def _all_hotel_boxes(self):
+        return (*self.hotel_boxes.values(), self.booking_box)
+
     def _hotels_changed(self, *_):
-        all_on = all(box.value for box in self.hotel_boxes.values())
+        all_on = all(box.value for box in self._all_hotel_boxes())
         self.hotel_toggle.text = "Tout décocher" if all_on else "Tout cocher"
         self._preview()
 
     def _toggle_hotels(self):
-        all_on = all(box.value for box in self.hotel_boxes.values())
-        for box in self.hotel_boxes.values():
+        all_on = all(box.value for box in self._all_hotel_boxes())
+        for box in self._all_hotel_boxes():
             box.value = not all_on
         self._hotels_changed()
 
@@ -225,15 +235,15 @@ class FetchView:
         rows = fetch.grid_rows(run, adults)
         if rebuild:
             self.table_box.clear()
-            hotels = list(dict.fromkeys(target.hotel for target in run.targets))
+            cols = fetch.columns(run)
             with self.table_box:
                 self.table = ui.table(rows=rows, row_key="night", pagination=31, columns=[
                     {"name": "label", "label": "Nuit", "field": "label", "align": "left"},
-                    *[{"name": f"hotel-{short}", "label": short, "field": f"hotel-{short}", "align": "left"}
-                      for short in hotels],
+                    *[{"name": field, "label": title, "field": field, "align": "left"}
+                      for field, title in cols.items()],
                 ]).props("dense flat rows-per-page-options=[31,62,0]").classes("w-full first-column-fixed")
-                for short in hotels:
-                    self.table.add_slot(f"body-cell-hotel-{short}", CELL)
+                for field in cols:
+                    self.table.add_slot(f"body-cell-{field}", CELL)
             self.adults_shown = (id(run), adults)
         else:
             self.table.update_rows(rows)

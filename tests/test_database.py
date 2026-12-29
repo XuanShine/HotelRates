@@ -785,6 +785,46 @@ class ChoiceMigrationTests(unittest.TestCase):
         with self.assertRaises(Exception):
             database.read_choices()
 
+    def test_migration_adds_url_booking_once_and_handles_empty_defaults(self):
+        database.fill_database()
+        expected = database.my_hotel().url_booking
+        self.assertIsNotNone(expected)
+        with closing(sqlite3.connect(history.db_path())) as db:
+            db.execute(
+                "CREATE TABLE hotel_old AS SELECT id, name, ville, short, id_tripadvisor, url_expedia, direct, "
+                "mon_hotel, concurrent, etoiles, chambres, note_booking, note_google FROM hotel"
+            )
+            db.execute("DROP TABLE hotel")
+            db.execute("ALTER TABLE hotel_old RENAME TO hotel")
+            db.commit()
+
+        with captured_logs() as logs:
+            database.fill_database()
+        self.assertEqual(logs, [])
+        self.assertEqual(database.my_hotel().url_booking, expected)
+        self.assertIsNone(database.find_hotel("LaPoste").url_booking)
+
+        # Un second démarrage n'écrase pas une valeur vidée par l'utilisateur.
+        with database.open_session() as session:
+            session.get(Hotel, "panorama").url_booking = None
+        database.fill_database()
+        self.assertIsNone(database.my_hotel().url_booking)
+
+        # first_hotels sans aucune url_booking ne casse pas la mise à niveau.
+        without_booking = [hotel.model_copy(update={"url_booking": None}) for hotel in database.first_hotels()]
+        with closing(sqlite3.connect(history.db_path())) as db:
+            db.execute(
+                "CREATE TABLE hotel_old AS SELECT id, name, ville, short, id_tripadvisor, url_expedia, direct, "
+                "mon_hotel, concurrent, etoiles, chambres, note_booking, note_google FROM hotel"
+            )
+            db.execute("DROP TABLE hotel")
+            db.execute("ALTER TABLE hotel_old RENAME TO hotel")
+            db.commit()
+        with patch.object(database, "first_hotels", return_value=without_booking), captured_logs() as logs:
+            database.fill_database()
+        self.assertEqual(logs, [])
+        self.assertIsNone(database.my_hotel().url_booking)
+
 
 if __name__ == "__main__":
     unittest.main()

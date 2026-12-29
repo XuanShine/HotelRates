@@ -254,6 +254,37 @@ class HistoryTests(unittest.TestCase):
         self.assertEqual(history.summary()["hotels"], ["LaPoste"])
         self.assertEqual(history.export_csv(), "concurrent;date_sejour;prix;date_releve;source\r\n")
 
+    def test_same_second_keeps_different_sources_and_replaces_same_source(self):
+        with at("2026-12-26 10:00:00"):
+            history.save_my_nights(pd.DataFrame({"prix": [80], "libre": [20], "dispo": [32]}, index=[day(0)]))
+            self.assertEqual(history.save_competitor_price(day(0), "Aroma", 88, "xotelo"), 1)
+            self.assertEqual(history.save_competitor_price(day(0), "Aroma", 73.4, "booking"), 1)
+            self.assertEqual(history.save_competitor_price(day(0), "Aroma", 75.5, "booking"), 1)
+        rows = history.find_prices(first=day(0), last=day(0), hotel="Aroma", adults=2)
+        by_source = {row["source"]: row["prix"] for row in rows}
+        self.assertEqual(by_source, {"wubook": 80.0, "xotelo": 88.0, "booking": 75.5})
+        self.assertEqual(len(rows), 3)
+
+    def test_booking_prices_are_separate_and_ignored_by_next_night_by_adults(self):
+        with at("2026-12-26 08:00:00"):
+            history.save_my_nights(self.my_nights())
+        with at("2026-12-26 09:00:00"):
+            history.save_read_prices({2: {day(0): 82.5}})
+            history.save_competitor_price(day(0), "Aroma", 73.4, "booking", adults=2)
+            history.save_competitor_price(day(0), "Aroma", 65.2, "booking", adults=1)
+            history.save_competitor_price(day(0), "Aroma", 88, "xotelo", adults=2)
+            history.save_competitor_price(day(0), "LaPoste", 72, "xotelo", adults=2)
+
+        booking_2 = history.my_booking_prices(day(0), day(0), adults=2)
+        self.assertEqual(booking_2["prix"].tolist(), [73.4])
+        self.assertEqual(booking_2["source"].tolist(), ["booking"])
+        self.assertEqual(history.my_booking_prices(day(0), day(0), adults=1)["prix"].tolist(), [65.2])
+        self.assertEqual(history.my_prices(day(0), day(0))["prix"].tolist(), [80.0])
+        self.assertEqual(history.my_current_prices(day(0), day(0), adults=2)["prix"].tolist(), [82.5])
+        self.assertEqual(history.competitor_prices(day(0), day(0))["hotel"].tolist(), ["LaPoste"])
+        # Un relevé Booking pour 1 adulte ne compte pas comme un relevé concurrent de cette nuit.
+        self.assertEqual(history.next_night_by_adults(3), day(0))
+
 
 class RecordingTests(unittest.TestCase):
     """What the scheduler records on its own."""

@@ -68,6 +68,20 @@ def _url(value):
     return value or None
 
 
+def _booking_page(value):
+    value = (value or "").strip()
+    if not value:
+        return None
+    match = re.fullmatch(
+        r"https://www\.booking\.com/hotel/([a-z]{2})/([a-z0-9_-]+)(?:\.[a-z]{2}(?:-[a-z]{2})?)?\.html(?:[?#]\S*)?",
+        value,
+        flags=re.IGNORECASE,
+    )
+    if not match:
+        raise ValueError("Adresse de la page de l'hôtel sur Booking attendue")
+    return f"https://www.booking.com/hotel/{match[1].lower()}/{match[2].lower()}.fr.html"
+
+
 def _column(value):
     """Nom court de l'hôtel."""
     value = _text(value)
@@ -86,7 +100,8 @@ _minutes = _number(5, 1440, required=True)  # moins de 5 minutes approcherait de
 _price = _number(10, 2000, decimals=2, required=True)
 
 HOTEL = {
-    "name": _text, "ville": _text, "short": _column, "concurrent": bool, "id_tripadvisor": _tripadvisor, "url_expedia": _url,
+    "name": _text, "ville": _text, "short": _column, "concurrent": bool, "id_tripadvisor": _tripadvisor,
+    "url_expedia": _url, "url_booking": _booking_page,
     "etoiles": _number(0, 5), "chambres": _number(1, 2000),
     "note_booking": _number(0, 10, decimals=1), "note_google": _number(0, 5, decimals=1),
 }
