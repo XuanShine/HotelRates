@@ -14,7 +14,7 @@ from loguru import logger
 from . import history, veille_competitive
 
 MAX_FAILURES = 10  # échecs de suite, tous scripts confondus : le site nous bloque sans doute, et l'automate utilise la même adresse IP
-SECONDS = {"direct": 6, "xotelo": 4, "agoda": 12, "trip": 5}  # durées mesurées le 27/12/2026 ; direct : 1 s Reservit/SiteMinder, 14 s Accor
+SECONDS = {"direct": 6, "xotelo": 4, "agoda": 12, "trip": 5, "booking": 4}  # durées mesurées le 27/12/2026 (booking : mesuré le 29/12/2026) ; direct : 1 s Reservit/SiteMinder, 14 s Accor
 BROWSERS = ("agoda", "trip")  # Accor ouvre aussi Chromium, mais via le sémaphore de veille_competitive
 
 _lock = threading.Lock()
@@ -26,6 +26,7 @@ class Target:
     night: date
     hotel: str  # Hotel.short
     adults: int
+    booking: bool = False  # mon prix sur Booking, sans tirage au sort
 
 
 @dataclass(frozen=True)
@@ -44,14 +45,16 @@ class AlreadyRunning(Exception):
     """Un relevé groupé tourne déjà."""
 
 
-def estimate(count, scripts, delay, methods) -> float:
-    """Secondes prévues pour `count` relevés."""
-    methods = list(methods)
-    average = sum(SECONDS[method] for method in methods) / len(methods)
-    browsers = sum(SECONDS[method] for method in methods if method in BROWSERS)
-    pace = (delay + average) / scripts
-    limit = browsers / len(methods) / veille_competitive.MAX_BROWSERS
-    return count * max(pace, limit)
+def estimate(count, scripts, delay, methods, booking=0) -> float:
+    """Secondes prévues pour `count` relevés et `booking` relevés sur Booking."""
+    total = booking * (delay + SECONDS["booking"])
+    browsers = booking * SECONDS["booking"]
+    if count:
+        methods = list(methods)
+        average = sum(SECONDS[method] for method in methods) / len(methods)
+        total += count * (delay + average)
+        browsers += count * sum(SECONDS[method] for method in methods if method in BROWSERS) / len(methods)
+    return max(total / scripts, browsers / veille_competitive.MAX_BROWSERS)
 
 
 class BulkFetch:
@@ -122,7 +125,9 @@ class BulkFetch:
         if done >= self.scripts:
             elapsed = time.monotonic() - self._started
             return elapsed / done * left
-        return estimate(left, self.scripts, self.delay, self.methods)
+        booking = sum(target.booking for target in self.targets)
+        initial = estimate(self.total - booking, self.scripts, self.delay, self.methods, booking=booking)
+        return initial * left / self.total
 
     def stop(self):
         """Arrêt demandé, sans effet si déjà terminé ou arrêté."""
@@ -164,9 +169,12 @@ class BulkFetch:
         hotel = self.hotels[target.hotel]
         price, source, failed = None, None, False
         try:
-            price, source = veille_competitive.fetch_reading(
-                hotel, pd.Timestamp(target.night), target.adults, self.methods,
-            )
+            if target.booking:
+                price, source = veille_competitive.fetch_booking(hotel, pd.Timestamp(target.night), target.adults)
+            else:
+                price, source = veille_competitive.fetch_reading(
+                    hotel, pd.Timestamp(target.night), target.adults, self.methods,
+                )
             if source is not None:
                 history.save_competitor_price(target.night, target.hotel, price, source, target.adults)
         except Exception as error:

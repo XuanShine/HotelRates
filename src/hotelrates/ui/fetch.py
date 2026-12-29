@@ -2,10 +2,10 @@
 from datetime import date, timedelta
 
 from .. import bulk_fetch, veille_competitive
-from ..database import read_hotels
+from ..database import my_hotel, read_hotels
 from ..models import ADULTS
 from . import events, settings
-from .formats import MISSING, NBSP, euros, number, plural, short_day
+from .formats import MISSING, NBSP, cents, euros, number, plural, short_day
 from .prices_page import SOURCES
 
 MAX_READINGS = 5000
@@ -24,9 +24,11 @@ def _days(value):
     return days
 
 
-def _hotels(value):
+def _hotels(value, required=True):
     if not value:
-        raise ValueError("Choisir au moins un hôtel")
+        if required:
+            raise ValueError("Choisir au moins un hôtel")
+        return []
     known = {hotel.short for hotel in read_hotels()}
     for short in value:
         if short not in known:
@@ -45,9 +47,11 @@ def _adults(value):
     return sorted(set(counts))
 
 
-def _methods(value):
+def _methods(value, required=True):
     if not value:
-        raise ValueError("Choisir au moins une méthode")
+        if required:
+            raise ValueError("Choisir au moins une méthode")
+        return []
     methods = []
     for method in value:
         if method not in veille_competitive.METHODS:
@@ -61,6 +65,7 @@ CHECKS = {
     "derniere_nuit": events.checked_night,
     "jours": _days,
     "hotels": _hotels,
+    "booking": bool,
     "adultes": _adults,
     "methodes": _methods,
     "scripts": settings._number(1, MAX_SCRIPTS, required=True),
@@ -80,7 +85,12 @@ def _nights(first, last, days):
 
 def checked(form):
     """(cibles, scripts, délai, méthodes), ou Refused avec tous les champs faux."""
-    values = settings._checked(form, CHECKS)
+    booking = bool(form.get("booking"))
+    checks = CHECKS | {
+        "hotels": lambda value: _hotels(value, required=not booking),
+        "methodes": lambda value: _methods(value, required=not (booking and not form.get("hotels"))),
+    }
+    values = settings._checked(form, checks)
     wrong = {}
     today = date.today()
     first, last = values["premiere_nuit"], values["derniere_nuit"]
@@ -95,19 +105,27 @@ def checked(form):
         wrong["jours"] = "Aucune nuit pour ces jours"
     if wrong:
         raise settings.Refused(**wrong)
-    hotels = [hotel.short for hotel in read_hotels() if hotel.short in values["hotels"]]
-    if values["methodes"] == ["direct"]:
-        missing = [hotel.short for hotel in read_hotels() if hotel.short in hotels and not hotel.direct]
+    mine = my_hotel()
+    if booking and not mine.url_booking:
+        raise settings.Refused(hotels="Pas de page Booking pour mon hôtel : la remplir dans Paramètres, Mon hôtel")
+    all_hotels = read_hotels()
+    hotels = [hotel.short for hotel in all_hotels if hotel.short in values["hotels"]]
+    if hotels and values["methodes"] == ["direct"]:
+        missing = [hotel.short for hotel in all_hotels if hotel.short in hotels and not hotel.direct]
         if missing:
             raise settings.Refused(methodes=f"Pas de site lu pour {', '.join(missing)} : choisir aussi une autre méthode")
     adults = values["adultes"]
-    count = len(nights) * len(hotels) * len(adults)
+    count = len(nights) * (len(hotels) + int(booking)) * len(adults)
     if count > MAX_READINGS:
         raise settings.Refused(f"{number(MAX_READINGS)} relevés au plus à la fois, ici {number(count)}")
-    targets = [
-        bulk_fetch.Target(night, hotel, count_)
-        for night in nights for hotel in hotels for count_ in adults
-    ]
+    targets = []
+    for night in nights:
+        for hotel in hotels:
+            for count_ in adults:
+                targets.append(bulk_fetch.Target(night, hotel, count_))
+        if booking:
+            for count_ in adults:
+                targets.append(bulk_fetch.Target(night, mine.short, count_, booking=True))
     return targets, values["scripts"], values["delai"], values["methodes"]
 
 
@@ -131,12 +149,17 @@ def describe(form):
     except settings.Refused:
         return ""
     nights = len({target.night for target in targets})
-    hotels = len({target.hotel for target in targets})
+    hotels = len({target.hotel for target in targets if not target.booking})
     adults = len({target.adults for target in targets})
-    detail = f"{plural(nights, 'nuit')} × {plural(hotels, 'hôtel')}"
+    booking = sum(target.booking for target in targets)
+    detail = plural(nights, "nuit")
+    if hotels:
+        detail += f" × {plural(hotels, 'hôtel')}"
     if adults > 1:
         detail += f" × {plural(adults, 'nombre')} d'adultes"
-    seconds = bulk_fetch.estimate(len(targets), scripts, delay, methods)
+    if booking:
+        detail += ", et mes prix Booking" if hotels else ", mes prix Booking"
+    seconds = bulk_fetch.estimate(len(targets) - booking, scripts, delay, methods, booking=booking)
     return f"{plural(len(targets), 'relevé')} ({detail}), {duration(seconds)}"
 
 
@@ -182,7 +205,18 @@ def _cell(result, stopped):
         return {"text": "Introuvable", "note": "", "kind": "missing"}
     if result.price is None:
         return {"text": MISSING, "note": "", "kind": "none"}
-    return {"text": euros(result.price), "note": SOURCES.get(result.source, result.source), "kind": "price"}
+    return {"text": euros(result.price, cents(result.price)), "note": SOURCES.get(result.source, result.source), "kind": "price"}
+
+
+def columns(run):
+    """{champ: titre} des colonnes de prix, dans l'ordre des cibles."""
+    cols = {}
+    for target in run.targets:
+        if target.booking:
+            cols["booking"] = "Mon prix Booking"
+        else:
+            cols[f"hotel-{target.hotel}"] = target.hotel
+    return cols
 
 
 def grid_rows(run, adults):
@@ -190,11 +224,12 @@ def grid_rows(run, adults):
     results = run.results
     stopped = not run.running
     nights = list(dict.fromkeys(target.night for target in run.targets))
-    hotels = list(dict.fromkeys(target.hotel for target in run.targets))
+    slots = list(dict.fromkeys((target.hotel, target.booking) for target in run.targets))
     rows = []
     for night in nights:
         row = {"night": night.isoformat(), "label": short_day(night)}
-        for hotel in hotels:
-            row[f"hotel-{hotel}"] = _cell(results.get(bulk_fetch.Target(night, hotel, adults)), stopped)
+        for hotel, booking in slots:
+            field = "booking" if booking else f"hotel-{hotel}"
+            row[field] = _cell(results.get(bulk_fetch.Target(night, hotel, adults, booking)), stopped)
         rows.append(row)
     return rows

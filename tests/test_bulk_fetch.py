@@ -233,6 +233,51 @@ class BulkFetchTests(unittest.TestCase):
         mixed = bulk_fetch.estimate(6, 2, 1, ("xotelo", "agoda", "trip"))
         average = (4 + 12 + 5) / 3
         self.assertEqual(mixed, 6 * max((1 + average) / 2, (12 + 5) / 3 / veille_competitive.MAX_BROWSERS))
+        self.assertEqual(
+            bulk_fetch.estimate(0, 3, 2, (), booking=6),
+            max(6 * (2 + 4) / 3, 6 * 4 / veille_competitive.MAX_BROWSERS),
+        )
+        self.assertEqual(
+            bulk_fetch.estimate(4, 2, 1, ("xotelo",), booking=2),
+            max((4 * (1 + 4) + 2 * (1 + 4)) / 2, (2 * 4) / veille_competitive.MAX_BROWSERS),
+        )
+
+    def test_booking_target_calls_fetch_booking_and_keeps_xotelo_same_night(self):
+        day = date.today()
+        targets = [
+            Target(day, "Aroma", 2),
+            Target(day, "Aroma", 2, booking=True),
+        ]
+        booking_calls = []
+
+        def fake_booking(hotel, night, adults):
+            booking_calls.append((hotel.short, pd_day(night), adults))
+            return 73.4, "booking"
+
+        with (
+            patch.object(history, "_now", return_value="2026-12-29 10:00:00"),
+            patch.object(veille_competitive, "fetch_reading", return_value=(85, "xotelo")) as reading,
+            patch.object(veille_competitive, "fetch_booking", side_effect=fake_booking),
+        ):
+            run = bulk_fetch.start(targets, self.hotels, scripts=2, delay=0, methods=("xotelo",))
+            wait_until(lambda: not run.running)
+        self.assertEqual(reading.call_count, 1)
+        self.assertEqual(booking_calls, [("Aroma", day.isoformat(), 2)])
+        self.assertEqual(run.counts(), (2, 0, 0, 0))
+        saved = history.find_prices(first=day, last=day, hotel="Aroma", adults=2)
+        self.assertEqual({row["source"]: row["prix"] for row in saved}, {"xotelo": 85.0, "booking": 73.4})
+
+    def test_booking_only_never_calls_fetch_reading(self):
+        day = date.today()
+        targets = [Target(day, "Aroma", 2, booking=True)]
+        with (
+            patch.object(veille_competitive, "fetch_reading", side_effect=AssertionError("must not call fetch_reading")),
+            patch.object(veille_competitive, "fetch_booking", return_value=(73.4, "booking")),
+        ):
+            run = bulk_fetch.start(targets, self.hotels, scripts=1, delay=0, methods=())
+            wait_until(lambda: not run.running)
+        self.assertEqual(run.counts(), (1, 0, 0, 0))
+        self.assertEqual(history.my_booking_prices(day, day, adults=2)["prix"].tolist(), [73.4])
 
 
 def pd_day(night):

@@ -11,7 +11,7 @@ from playwright.sync_api import TimeoutError as PlaywrightTimeoutError
 
 sys.path[:0] = [str(Path(__file__).resolve().parents[1] / "src")]
 
-from hotelrates.scraper import scrape_accor, scrape_agoda, scrape_kayak, scrape_reservit, scrape_siteminder, scrape_trip
+from hotelrates.scraper import scrape_accor, scrape_agoda, scrape_booking, scrape_kayak, scrape_reservit, scrape_siteminder, scrape_trip
 
 
 def _fake_response(payload):
@@ -480,6 +480,43 @@ class OfficialSiteTests(unittest.TestCase):
         html = "<script>self.__next_f.push([1," + __import__("json").dumps(text) + "])</script>"
         self.assertEqual(scrape_trip._prices_without_city_tax(html)["Hotel A"], (72.78, 72.78))
         self.assertEqual(scrape_trip._prices_without_city_tax("<html></html>"), {})
+
+    def test_booking_lowest_price_without_city_tax(self):
+        night = date(2027, 2, 12)
+        charges = [
+            {"type": "percentage__included", "value": "6.67270000000009"},
+            {"type": "per_person_per_night__included", "value": "6.00000000000009"},
+        ]
+
+        def payload(offers, checkin="2027-02-12", checkout="2027-02-13", currency="EUR"):
+            return {"checkin": checkin, "checkout": checkout, "currency": currency, "offers": offers}
+
+        # Taxe de séjour retirée (79.40 -> 73.4), offre 1 personne moins chère ignorée pour 2 adultes.
+        offers = [
+            {"price": "60.00", "persons": 1, "charges": charges},
+            {"price": "79.40", "persons": 2, "charges": charges},
+            {"price": "95.00", "persons": 3, "charges": charges},
+        ]
+        self.assertEqual(scrape_booking._lowest(payload(offers), night, 2), 73.4)
+        # Offre 3 personnes acceptée pour 2 adultes.
+        triple = [{"price": "85.50", "persons": 3, "charges": [
+            {"type": "percentage__included", "value": "7.0"},
+            {"type": "per_person_per_night__included", "value": "4.0"},
+        ]}]
+        self.assertEqual(scrape_booking._lowest(payload(triple), night, 2), 81.5)
+        # Liste vide ou aucune chambre assez grande -> None.
+        self.assertIsNone(scrape_booking._lowest(payload([]), night, 2))
+        self.assertIsNone(scrape_booking._lowest(payload([{"price": "60.00", "persons": 1, "charges": charges}]), night, 2))
+        # Mauvaise date, autre devise, taxes non détaillées -> RuntimeError.
+        with self.assertRaises(RuntimeError):
+            scrape_booking._lowest(payload(offers, checkin="2027-02-13", checkout="2027-02-14"), night, 2)
+        with self.assertRaises(RuntimeError):
+            scrape_booking._lowest(payload(offers, checkout="2027-02-14"), night, 2)
+        with self.assertRaises(RuntimeError):
+            scrape_booking._lowest(payload(offers, currency="USD"), night, 2)
+        no_vat = [{"price": "79.40", "persons": 2, "charges": [{"type": "per_person_per_night__included", "value": "6.0"}]}]
+        with self.assertRaisesRegex(RuntimeError, "détaillé les taxes"):
+            scrape_booking._lowest(payload(no_vat), night, 2)
 
 
 if __name__ == "__main__":

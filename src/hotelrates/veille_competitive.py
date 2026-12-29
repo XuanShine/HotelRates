@@ -13,7 +13,7 @@ from concurrent.futures import ThreadPoolExecutor
 from . import history
 from .database import find_hotel, followed, read_hotels, read_settings
 from .limits import MAX_COMPETITOR_PRICE, MIN_OFFICIAL_RATIO, outliers
-from .models import ADULTS
+from .models import ADULTS, BOOKING
 from .nights import calendar
 from .scraper import xotelo
 import importlib
@@ -214,6 +214,17 @@ def fetch_reading(hotel, night, adults=2, methods=tuple(METHODS)):
     if no_offer:
         return None, no_offer
     return 0, None
+
+
+def fetch_booking(hotel, night, adults=2):
+    """(prix au centime, « booking ») de la page Booking de l'hôtel, prix None sans offre. Lève si la page ne répond pas."""
+    if not hotel.url_booking:
+        raise NoAnswer("pas de page Booking pour cet hôtel")
+    from .scraper import scrape_booking
+
+    with _browsers:
+        price = scrape_booking.lowest_price(hotel.url_booking, _night_date(night), adults)
+    return (None if price is None else round(float(price), 2)), BOOKING
 
 
 def _pair_key(night, hotel):

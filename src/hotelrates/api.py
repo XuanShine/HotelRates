@@ -107,7 +107,7 @@ def list_prices(
     nuit_max: date | None = Query(default=None, description="Dernière nuit comprise (AAAA-MM-JJ)"),
     hotel: str | None = Query(default=None, description="Nom court de l'hôtel (`Hotel.short`)"),
     adulte: int | None = Query(default=None, ge=1, le=4, description="Nombre d'adultes (1 à 4)"),
-    source: str | None = Query(default=None, description="Origine du relevé (`wubook`, `wubook-lu`, `xotelo`, `agoda`, …)"),
+    source: str | None = Query(default=None, description="Origine du relevé (`wubook`, `wubook-lu`, `booking`, `xotelo`, `agoda`, …)"),
     releve_min: datetime | None = Query(default=None, description="Relevés à partir de cette date/heure"),
     offre: bool | None = Query(
         default=None,
@@ -130,7 +130,7 @@ def latest_prices(
     nuit_max: date | None = Query(default=None, description="Dernière nuit comprise (AAAA-MM-JJ)"),
     hotel: str | None = Query(default=None, description="Nom court de l'hôtel (`Hotel.short`)"),
     adulte: int | None = Query(default=None, ge=1, le=4, description="Nombre d'adultes (1 à 4)"),
-    source: str | None = Query(default=None, description="Origine du relevé (`wubook`, `wubook-lu`, `xotelo`, `agoda`, …)"),
+    source: str | None = Query(default=None, description="Origine du relevé (`wubook`, `wubook-lu`, `booking`, `xotelo`, `agoda`, …)"),
     offre: bool | None = Query(
         default=None,
         description="true : seulement les hôtels avec un prix au dernier relevé ; false : seulement ceux sans offre ; absent : les deux",
