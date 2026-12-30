@@ -9,11 +9,11 @@ from datetime import datetime, timedelta
 
 import pandas as pd
 from loguru import logger
-from sqlalchemy import func, insert
+from sqlalchemy import func, insert, inspect
 from sqlmodel import select
 
 from .database import my_hotel, open_session, open_to_read
-from .models import BOOKING, EtatNuit, MY_SOURCES, PrixHotel, WUBOOK, WUBOOK_READ
+from .models import BOOKING, EtatNuit, MY_SOURCES, PrixHotel, PrixStrategie, WUBOOK, WUBOOK_READ
 from .paths import db_path
 
 CHEAPEST_WITHIN = pd.Timedelta(hours=24)
@@ -422,3 +422,52 @@ def backup():
     """Contenu d'une copie de la base, complète même si l'automate écrit au même moment."""
     with open_to_read() as connection:
         return connection.connection.driver_connection.serialize()
+
+
+def _opt_float(value):
+    return None if value is None or pd.isna(value) else float(value)
+
+
+@never_blocks
+def save_strategies(table):
+    """Enregistre les prix des stratégies dans `prixstrategie` (une ligne par nuit, stratégie et jour)."""
+    if table is None or table.empty:
+        return 0
+    now = _now()
+    today = now[:10]
+    rows = [
+        {
+            "nuit": _day(row.nuit),
+            "strategie": str(row.strategie),
+            "jour": today,
+            "calcule_le": now,
+            "base": _opt_float(row.base),
+            "prix": _opt_float(row.prix),
+            "raison": str(row.raison),
+        }
+        for row in table.itertuples(index=False)
+    ]
+    with open_session() as session:
+        return session.connection().execute(insert(PrixStrategie).prefix_with("OR REPLACE"), rows).rowcount
+
+
+def last_strategies():
+    """Dernier calcul enregistré des stratégies, nuits à partir d'aujourd'hui, triées par nuit."""
+    columns = list(PrixStrategie.model_fields)
+    with open_to_read() as connection:
+        if not inspect(connection).has_table("prixstrategie"):
+            return pd.DataFrame(columns=columns)
+        latest = connection.execute(select(func.max(PrixStrategie.calcule_le))).scalar()
+        if latest is None:
+            return pd.DataFrame(columns=columns)
+        today = _day(pd.Timestamp.now().normalize())
+        statement = (
+            select(PrixStrategie)
+            .where(PrixStrategie.calcule_le == latest, PrixStrategie.nuit >= today)
+            .order_by(PrixStrategie.nuit, PrixStrategie.strategie)
+        )
+        return pd.read_sql_query(
+            statement,
+            connection,
+            parse_dates={"nuit": "%Y-%m-%d", "jour": "%Y-%m-%d", "calcule_le": "%Y-%m-%d %H:%M:%S"},
+        )

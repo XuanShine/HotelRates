@@ -14,11 +14,12 @@ sys.path.insert(0, str(ROOT / "src"))
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 import pandas as pd
+import requests
 import schedule
 from loguru import logger
 
 from fakes import COMPETITORS, FakeWubook, captured_logs, change_settings, data_folder, fill_choices, fill_readings, night
-from hotelrates import database, history, price, scheduler, wubook_api
+from hotelrates import database, history, pms, price, scheduler, wubook_api
 from hotelrates.nights import calendar
 from hotelrates.wubook_api import SOLD_ROOM
 
@@ -98,6 +99,7 @@ class YieldRevenueTests(unittest.TestCase):
         self.assertNotIn(night(3), sent)  # non is not sent
         self.assertIn(night(0), sent)
         self.assertFalse(history.my_prices().empty)
+        self.assertFalse(history.last_strategies().empty)
 
     def test_a_refusal_stops_the_cycle_and_is_logged(self):
         for method in ("fetch_rooms_values", "update_plan_prices"):
@@ -149,7 +151,7 @@ class YieldRevenueTests(unittest.TestCase):
             database.save_choices([target], maj="[95]", note="Festival")
             return real(releves, nuits, maintenant)
 
-        with patch.object(scheduler.price, "prix_concurrents", side_effect=during), captured_logs():
+        with patch.object(price, "prix_concurrents", side_effect=during), captured_logs():
             scheduler.yield_revenue()
         choice = database.read_choices()[target.strftime("%Y-%m-%d")]
         self.assertEqual((choice.maj, choice.note), ("[95]", "Festival"))
@@ -170,6 +172,41 @@ class YieldRevenueTests(unittest.TestCase):
         self.assertNotIn(night(1), sent)
         self.assertTrue(night(0) in sent)
         self.assertNotIn(night(20), sent)
+
+    def test_closed_rooms_reduce_dispo_and_survive_pms_outage(self):
+        change_settings(jours_vente=95)
+        nights = calendar(95)
+        target = nights[90]
+        fill_readings([target], COMPETITORS, [60, 70, 80, 90, 100, 110, 120])
+
+        self.wubook.free_rooms = 32
+        with captured_logs():
+            scheduler.yield_revenue()
+        empty_price = self.wubook.prices[SOLD_ROOM, night(90)]
+
+        self.wubook.free_rooms = 25
+        self.wubook.prices.clear()
+        with (
+            patch.object(pms, "configured", return_value=True),
+            patch.object(pms, "closed_rooms", return_value=pd.Series(7.0, index=nights)),
+            captured_logs(),
+        ):
+            scheduler.yield_revenue()
+        self.assertEqual(self.wubook.prices[SOLD_ROOM, night(90)], empty_price)
+        state = history.my_nights(target, target).iloc[-1]
+        self.assertEqual((state["libre"], state["dispo"]), (25, 25))
+        self.assertEqual(price.calcul_ecart(90, state["libre"], state["dispo"]), price.calcul_ecart(90, 32, 32))
+
+        self.wubook.prices.clear()
+        with (
+            patch.object(pms, "configured", return_value=True),
+            patch.object(pms, "closed_rooms", side_effect=requests.ConnectionError("PMS en panne")),
+            captured_logs() as logs,
+        ):
+            scheduler.yield_revenue()
+        self.assertIn("INFO yield_revenue... DONE\n", logs)
+        self.assertEqual(self.wubook.prices[SOLD_ROOM, night(90)], empty_price)
+        self.assertEqual(history.my_nights(target, target).iloc[-1]["dispo"], 25)
 
 
 class ExactPriceTests(unittest.TestCase):
@@ -213,6 +250,44 @@ class RequestTests(unittest.TestCase):
         with captured_logs() as logs:
             scheduler.watch_requests()
         self.assertFalse(any("UPDATE_GO" in line for line in logs), logs)
+
+
+class ReadStaysTests(unittest.TestCase):
+    def setUp(self):
+        self.enterContext(data_folder())
+        self.wubook = self.enterContext(FakeWubook(free_rooms=32))
+        database.fill_database()
+        pms._last_full = None
+
+    def tearDown(self):
+        pms._last_full = None
+
+    def test_without_key_does_nothing(self):
+        with patch.dict(os.environ, PMS_URL="", PMS_API_KEY=""), captured_logs() as logs:
+            scheduler.read_stays()
+        self.assertEqual(logs, [])
+        self.assertEqual(self.wubook.updates, [])
+
+    def test_pms_failure_is_logged_and_sends_nothing(self):
+        with (
+            patch.dict(os.environ, PMS_URL="https://pms.example/api/v1", PMS_API_KEY="secret-key"),
+            patch.object(pms, "update_stays", side_effect=RuntimeError("PMS en panne")),
+            captured_logs() as logs,
+        ):
+            scheduler.read_stays()
+        self.assertTrue(any("read_stays... FAILED" in line for line in logs), logs)
+        self.assertEqual(self.wubook.updates, [])
+
+    def test_successful_read_logs_stay_count_and_never_updates_wubook(self):
+        with (
+            patch.dict(os.environ, PMS_URL="https://pms.example/api/v1", PMS_API_KEY="secret-key"),
+            patch.object(pms, "update_stays", return_value=42),
+            captured_logs() as logs,
+        ):
+            scheduler.read_stays()
+        self.assertIn("INFO 42 stay(s) read\n", logs)
+        self.assertIn("INFO read_stays... DONE\n", logs)
+        self.assertEqual(self.wubook.updates, [])
 
 
 if __name__ == "__main__":

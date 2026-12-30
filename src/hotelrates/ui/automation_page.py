@@ -14,6 +14,7 @@ JOBS = (
     ("fill_missing_price", "Relever un prix manquant", "toutes les {minutes_prix_manquant} minutes environ"),
     ("update_prices_by_adults", "Relever une nuit pour 1 à 4 adultes", "toutes les {minutes_adultes} minutes"),
     ("find_price_today", "Relever tous les prix de ce soir", "chaque jour à {heure_ce_soir}"),
+    ("read_stays", "Lire les réservations dans le PMS", "toutes les heures"),
     ("UPDATE_GO", "Mise à jour demandée avec le bouton", "sur demande"),
 )
 TITLES = {name: title.partition(" sur les ")[0] for name, title, _ in JOBS} | {

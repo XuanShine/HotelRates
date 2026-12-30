@@ -43,6 +43,8 @@ Par défaut, seule la machine qui l'héberge y a accès. Pour l'ouvrir d'ailleur
 | Réglages de l'automate | table `reglages` de la même base |
 | Types de chambres WuBook et leur choix « Synchro adulte » | table `typechambre` de la même base |
 | Événements (salons, festivals…), jours fériés et vacances scolaires | table `evenement` de la même base |
+| Séjours lus dans le PMS et annulations historiques WuBook (sans nom de client) | table `sejourpms` de la même base |
+| Prix calculés chaque jour par les stratégies V1 et Prévision | table `prixstrategie` de la même base |
 | Journal de l'automate | `data/automate.log` |
 
 **Sauvegarder `data/`** : une nuit passée n'est plus calculée, l'historique est sa seule trace. La page Historique permet aussi de télécharger la base ou un fichier CSV (bouton « Exporter »).
@@ -106,14 +108,23 @@ Cliquer sur une nuit affiche son détail à droite (en bas sur téléphone) : oc
 
 Page `/recuperer` : choisir des nuits, des hôtels, un ou plusieurs nombres d'adultes et les méthodes (site de l'hôtel, Xotelo, Agoda, Trip.com), puis lancer un relevé. Une case à part relève aussi mes prix sur la page Booking de mon hôtel, sans tirage au sort (seulement pour mon hôtel). « Scripts en parallèle » est le nombre de relevés menés en même temps ; chaque script attend le délai indiqué entre deux de ses relevés. Pour chaque prix, une méthode est tirée au sort parmi celles choisies ; si elle échoue ou ne trouve rien, une autre est essayée, jamais deux fois la même. Le site de l'hôtel n'est lu que pour les hôtels qui en ont un. Un `–` n'est enregistré que si Xotelo ou le site de l'hôtel dit qu'il n'y a plus de chambre. Quand plusieurs sites ont répondu en moins de 24 heures, les pages et le calcul gardent le moins cher. Au-delà, une flèche du Dashboard peut venir d'un simple changement de site. Après 10 échecs de suite, le relevé s'arrête tout seul. Fermer la page ne l'arrête pas ; relancer l'interface si. Les prix déjà trouvés restent dans l'historique. Ceux des concurrents pour 2 adultes comptent dans le prochain calcul de mes prix.
 
+## Stratégies de prix
+
+Deux stratégies calculent mes prix, détaillées dans `price.md` :
+
+- **V1** compare le remplissage de chaque nuit à un objectif fixe, puis place mon prix entre ceux des concurrents ;
+- **Prévision** part des prix vendus ces 8 dernières semaines, ajustés à la saison, puis monte ou baisse selon le nombre de chambres attendues. Elle a besoin du PMS (`PMS_URL` et `PMS_API_KEY`), lu toutes les heures en lecture seule.
+
+Dans « Paramètres », « Autres paramètres », **Stratégie appliquée** choisit celle dont les prix partent vers WuBook (V1 par défaut). **Stratégies affichées** choisit celles que la page `/strategies` compare au prix envoyé, sans rien envoyer. Si Prévision est appliquée et n'a pas de prix pour une nuit, le prix en place dans WuBook est gardé.
+
 ## Paramètres
 
 Le menu « Paramètres » de l'interface a quatre pages. L'automate en tient compte sans redémarrage.
 
-- **Mon hôtel** : nom, ville, étoiles, chambres, notes Booking et Google, page Booking (où mes prix Booking sont lus). Le nombre de chambres sert à calculer le taux d'occupation, donc mes prix.
+- **Mon hôtel** : nom, ville, étoiles, chambres, notes Booking et Google, page Booking (où mes prix Booking sont lus). Le nombre de chambres sert à calculer le taux d'occupation, donc mes prix. Les chambres hors vente lues dans le PMS sont retirées de ce nombre.
 - **Liste des hôtels** : ajouter, modifier ou retirer un hôtel (nom, ville, TripAdvisor…). Les prix d'un concurrent comptent dans le calcul des miens ; ceux des autres, comme Esprit d'Azur, sont seulement relevés. Un hôtel retiré garde son historique. L'automate lit le site de l'hôtel s'il en a un, et Xotelo, puis garde le moins cher des deux. Un prix du site de l'hôtel est écarté s'il est inférieur à la moitié du prix le plus bas jamais relevé ailleurs pour cet hôtel (un hôtel fermé peut afficher un prix provisoire). S'il n'a toujours pas de prix, il cherche sur Agoda puis Trip.com, par le nom et la ville. Tous ces prix sont en euros, TVA comprise, sans taxe de séjour. Sur Xotelo, seuls comptent Booking, Expedia, Hotels.com, Agoda, Trip.com et les sites officiels (liste `KEPT_SITES` de `scraper/xotelo.py`).
 - **Synchro WuBook** : télécharger les types de chambres depuis WuBook (en lecture seule) et choisir pour chacun le champ « Synchro adulte » (1 à 4). Ce choix sert uniquement à lire mon prix en vente dans WuBook (affiché dans le Dashboard) ; rien n'y est envoyé.
-- **Autres paramètres** : nombre de nuits suivies, nuits à vendre, fréquence des relevés et du calcul, heure du relevé de ce soir, prix minimum et maximum.
+- **Autres paramètres** : nombre de nuits suivies, nuits à vendre, fréquence des relevés et du calcul, heure du relevé de ce soir, stratégie appliquée et stratégies affichées, prix minimum et maximum.
 
 L'automate remplit la base à son premier démarrage, avec les valeurs de `src/hotelrates/database.py`. Ensuite, la base fait foi.
 
@@ -212,6 +223,8 @@ Le calcul d'une nuit part du dernier relevé de chaque concurrent. Si d'autres s
 | `API_TOKEN` | jeton de l'API (`Authorization: Bearer …`), qui sans lui ne s'ouvre qu'avec le mot de passe de l'interface | |
 | `UI_HOST`, `UI_PORT` | adresse et port de l'interface | `127.0.0.1`, `8080` |
 | `MIN_PRICE`, `MAX_PRICE` | prix minimum et maximum d'une base neuve ; ensuite, ils se changent dans « Autres paramètres » | `45`, `600` |
+| `PMS_URL` | adresse de l'API du PMS en lecture seule (ex. `https://…/api/v1`), active avec `PMS_API_KEY` la stratégie Prévision et la lecture des chambres hors vente | |
+| `PMS_API_KEY` | clé d'accès à l'API du PMS (`Authorization: Bearer …`), jamais affichée dans les journaux | |
 | `MAX_JOB_SECONDS` | durée au-delà de laquelle une tâche bloquée fait redémarrer l'automate | `3600` |
 
 ## Développement

@@ -185,8 +185,10 @@ class FakeWubook:
 
 @contextmanager
 def data_folder():
-    """An empty data folder inside `with`."""
+    """An empty data folder inside `with`, without PMS credentials from the environment."""
     with tempfile.TemporaryDirectory() as folder, patch.dict(os.environ, DATA_DIR=folder):
+        os.environ.pop("PMS_URL", None)
+        os.environ.pop("PMS_API_KEY", None)
         yield folder
 
 

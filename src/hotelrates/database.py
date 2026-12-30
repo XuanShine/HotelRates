@@ -121,6 +121,10 @@ def _upgrade(connection):
         connection.execute(text("ALTER TABLE reglages ADD COLUMN minutes_adultes INTEGER NOT NULL DEFAULT 30"))
     if lacks("reglages", "jours_vente"):
         connection.execute(text("ALTER TABLE reglages ADD COLUMN jours_vente INTEGER NOT NULL DEFAULT 365"))
+    if lacks("reglages", "strategie"):
+        connection.execute(text("ALTER TABLE reglages ADD COLUMN strategie VARCHAR NOT NULL DEFAULT 'v1'"))
+    if lacks("reglages", "strategies_affichees"):
+        connection.execute(text("ALTER TABLE reglages ADD COLUMN strategies_affichees VARCHAR NOT NULL DEFAULT 'v1,prevision'"))
 
 
 def _copy_database(reason):

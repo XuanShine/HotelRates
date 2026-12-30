@@ -10,6 +10,7 @@ WUBOOK = "wubook"  # source de mon prix envoyé à WuBook, pour 2 adultes
 WUBOOK_READ = "wubook-lu"  # source de mon prix lu dans WuBook, pour 1 à 4 adultes, dans les types de chambres choisis page « Synchro WuBook »
 BOOKING = "booking"  # source de mon prix public lu sur la page Booking de mon hôtel, pour 1 à 4 adultes
 MY_SOURCES = (WUBOOK, WUBOOK_READ)  # les autres sources donnent des prix publics
+STRATEGIES = {"v1": "V1", "prevision": "Prévision"}
 
 
 class PrixHotel(SQLModel, table=True):
@@ -103,6 +104,7 @@ class Settings(SQLModel, table=True):
         CheckConstraint("minutes_releve > 0 AND minutes_prix_manquant > 0 AND minutes_adultes > 0 AND minutes_calcul > 0", name="minutes_positives"),
         CheckConstraint("heure_ce_soir GLOB '[01][0-9]:[0-5][0-9]' OR heure_ce_soir GLOB '2[0-3]:[0-5][0-9]'", name="heure_valide"),
         CheckConstraint("prix_min > 0 AND prix_min < prix_max", name="prix_min_sous_prix_max"),
+        CheckConstraint("strategie IN ('v1', 'prevision')", name="strategie_connue"),
     )
 
     id: int = Field(default=1, primary_key=True)
@@ -115,6 +117,14 @@ class Settings(SQLModel, table=True):
     minutes_calcul: int = 10  # entre deux calculs de mes prix, envoyés à WuBook
     prix_min: float = 45  # ce qui part vers WuBook est toujours entre ces deux prix, en euros
     prix_max: float = 600
+    strategie: str = "v1"  # stratégie appliquée : ses prix partent vers WuBook
+    strategies_affichees: str = "v1,prevision"  # stratégies comparées sur la page Stratégies
+
+    @property
+    def shown_strategies(self):
+        """Clés des stratégies affichées, dans l'ordre de STRATEGIES."""
+        chosen = {key.strip() for key in (self.strategies_affichees or "").split(",")}
+        return [key for key in STRATEGIES if key in chosen]
 
 
 class TypeChambre(SQLModel, table=True):
@@ -157,3 +167,36 @@ class Evenement(SQLModel, table=True):
     regle: str | None = None  # règle de prix proposée, au format de `maj` : [250, 500]. Jamais appliquée seule
     source: str | None = None  # page où vérifier les dates
     note: str | None = None
+
+
+class SejourPms(SQLModel, table=True):
+    """Une chambre réservée, lue dans le PMS, sans aucun nom de client."""
+
+    __tablename__ = "sejourpms"
+    __table_args__ = (PrimaryKeyConstraint("source", "reservation", "rang"), {"sqlite_with_rowid": False})
+
+    source: str = Field(primary_key=True)  # pms, ou wubook : annulations d'avant le PMS, importées une fois
+    reservation: int = Field(primary_key=True)
+    rang: int = Field(primary_key=True)  # 0, 1, 2… dans la réservation
+    chambre: str | None = None
+    chambre_2c: bool = False  # chambre du type vendu par l'automate (2C)
+    arrivee: str  # 2027-05-12
+    depart: str
+    reserve_le: str  # 2026-12-26 15:30:00, heure de Paris
+    annule_le: str | None = None
+    montant: float | None = None  # euros, pour tout le séjour
+
+
+class PrixStrategie(SQLModel, table=True):
+    """Prix calculé par chaque stratégie pour une nuit, au dernier calcul de chaque jour."""
+
+    __tablename__ = "prixstrategie"
+    __table_args__ = (PrimaryKeyConstraint("nuit", "strategie", "jour"), {"sqlite_with_rowid": False})
+
+    nuit: str = Field(primary_key=True)  # 2027-05-12
+    strategie: str = Field(primary_key=True)  # v1, prevision
+    jour: str = Field(primary_key=True)  # 2026-12-26
+    calcule_le: str  # 2026-12-26 15:30:00, heure de Paris
+    base: float | None = None  # prix avant la règle de la nuit ; vide pour la V1
+    prix: float | None = None
+    raison: str

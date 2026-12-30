@@ -4,10 +4,12 @@ from html import escape
 
 import pandas as pd
 
+from ..models import STRATEGIES
 from .formats import DAYS, FULL_DAYS, MONTHS, euros, percent, short_day
 
 MINE = "#1f4e5f"
 OTHERS = "#7c8ba1"
+STRATEGY_COLORS = {"v1": "#c2701c", "prevision": "#6d5bd0"}
 TEXT = "#1e293b"
 MUTED = "#5b6b82"
 GRID = "#e8ecf1"
@@ -42,6 +44,42 @@ def prices(nights):
         band | {"name": "high", "data": _values(nights["high"] - nights["low"]), "areaStyle": {"color": BAND}},
         _event_bands(nights["event"]),
     ])
+
+
+def strategies_legend(shown):
+    """Entrées de `theme.legend` pour le graphique des stratégies."""
+    return (
+        ("line", MINE, "Prix envoyé"),
+        *(("line", STRATEGY_COLORS[key], STRATEGIES[key]) for key in shown),
+        ("line", OTHERS, "Concurrents, médiane"),
+        ("area", EVENT, "Événement"),
+    )
+
+
+def strategies(nights, shown):
+    """Prix envoyé face aux stratégies affichées et à la médiane des concurrents."""
+    days = list(nights.index)
+    tips = [
+        _tip(short_day(day), row.event, [
+            (MINE, "Prix envoyé", euros(row.sent, 2)),
+            *(
+                (STRATEGY_COLORS[key], STRATEGIES[key], euros(getattr(row, f"price_{key}"), 2))
+                for key in shown
+            ),
+            (OTHERS, "Concurrents, médiane", euros(row.median)),
+        ])
+        for day, row in zip(days, nights.itertuples())
+    ]
+    series = [
+        _line("Prix envoyé", nights["sent"], MINE, tips, z=5),
+        *(
+            _line(STRATEGIES[key], nights[f"price_{key}"], STRATEGY_COLORS[key], z=4)
+            for key in shown
+        ),
+        _line("Concurrents, médiane", nights["median"], OTHERS, z=3),
+        _event_bands(nights["event"]),
+    ]
+    return _options(days, series)
 
 
 def evolution(by_day, highlighted):

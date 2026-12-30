@@ -13,10 +13,10 @@ import pandas as pd
 from loguru import logger
 from sqlalchemy.exc import DBAPIError
 
-from .. import history, journal, nights, price
+from .. import history, journal, nights, price, strategies
 from ..database import competitors, followed, my_hotel, read_settings, save_choices
 from ..limits import describe_dates, outliers, price_bounds
-from ..models import MY_SOURCES, WUBOOK
+from ..models import MY_SOURCES, STRATEGIES, WUBOOK
 from .formats import FULL_MONTHS, NBSP, ago, cents, euros, number
 
 CACHE_SECONDS = 60  # une relecture de la base au plus une fois par minute, quel que soit le nombre de pages
@@ -142,6 +142,13 @@ class Snapshot:
         self.read_at = datetime.now()
         self.today = pd.Timestamp.now().normalize()
         self.lowest, self.highest = price_bounds()
+        self.strategy = read_settings().strategie
+        self.bases = {}
+        if self.strategy == "prevision":
+            last = history.last_strategies()
+            if not last.empty:
+                prev = last[(last["strategie"] == "prevision") & last["base"].notna()]
+                self.bases = dict(zip(prev["nuit"], prev["base"].astype(float)))
         loaded = nights.load_nights()
         last = loaded.index[-1]
         public = history.public_prices(self.today, last, adults=2)
@@ -203,8 +210,11 @@ class Snapshot:
         """Prix que WuBook recevra pour cette nuit avec cette règle. None : prix laissé tel quel."""
         row = self.nights.loc[night]
         gap = price.calcul_ecart((night - self.today).days, row["free"], row["rooms"])
-        around = self.market.loc[night] if market is None else market
-        value = price.prix_selon_maj(maj, gap, list(around), self.lowest)
+        if market is None and self.strategy == "prevision":
+            value = strategies.price_with_rule(self.bases.get(night, float("nan")), maj, gap, self.lowest)
+        else:
+            around = self.market.loc[night] if market is None else market
+            value = price.prix_selon_maj(maj, gap, list(around), self.lowest)
         return None if pd.isna(value) else round(min(max(value, self.lowest), self.highest), 2)
 
     def night_prices(self, night, readings):
@@ -448,14 +458,17 @@ def compare(readings, since=None):
 def calculated_prices(snapshot, adults, readings):
     """{nuit: prix ou None} pour les nuits de `snapshot.nights`.
 
-    Pour 2 adultes : exactement ce que WuBook recevra. Pour 1, 3 ou 4 adultes : même formule sur les
-    relevés publics des concurrents pour ce nombre d'adultes ; les nuits sans aucun concurrent
-    relevé pour ce nombre d'adultes sont absentes. None signifie que la règle garde le prix en place.
+    Pour 2 adultes : exactement ce que WuBook recevra. Pour 1, 3 ou 4 adultes : `{}` si la stratégie
+    Prévision est appliquée (elle ne calcule que pour 2 adultes) ; sinon même formule V1 sur les
+    relevés publics des concurrents pour ce nombre d'adultes, les nuits sans aucun concurrent relevé
+    étant absentes. None signifie que la règle garde le prix en place.
     """
     if snapshot.nights.empty:
         return {}
     if adults == 2:
         return {night: snapshot.price_with_rule(night, rule) for night, rule in snapshot.nights["rule"].items()}
+    if snapshot.strategy == "prevision":
+        return {}
     if readings is None or readings.empty:
         return {}
     comp_names = competitors()
@@ -479,3 +492,36 @@ def last_events(my_nights):
     """{nuit: événement}, d'après la dernière ligne d'EtatNuit enregistrée pour chaque nuit."""
     last = my_nights.drop_duplicates("nuit", keep="last").dropna(subset="evenement")
     return dict(zip(last["nuit"], last["evenement"]))
+
+
+def read_strategies():
+    """Dernier calcul des stratégies, joint au prix envoyé et aux concurrents de l'instantané."""
+    current = read_settings()
+    raw = history.last_strategies()
+    if raw.empty:
+        return {
+            "applied": current.strategie,
+            "shown": current.shown_strategies,
+            "computed_at": None,
+            "nights": pd.DataFrame(),
+        }
+    snapshot = read_snapshot()
+    index = pd.DatetimeIndex(sorted(raw["nuit"].unique()))
+    snap = snapshot.nights.reindex(index)
+    table = pd.DataFrame({
+        "sent": snap["price"].astype(float),
+        "low": snap["low"].astype(float),
+        "median": snap["median"].astype(float),
+        "high": snap["high"].astype(float),
+        "event": snap["event"].fillna(""),
+    }, index=index)
+    for key in STRATEGIES:
+        part = raw[raw["strategie"] == key].drop_duplicates("nuit", keep="last").set_index("nuit")
+        table[f"price_{key}"] = part["prix"].reindex(index).astype(float)
+        table[f"reason_{key}"] = part["raison"].reindex(index).fillna("")
+    return {
+        "applied": current.strategie,
+        "shown": current.shown_strategies,
+        "computed_at": raw["calcule_le"].iloc[0],
+        "nights": table,
+    }

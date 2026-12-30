@@ -14,7 +14,7 @@ import pandas as pd
 ROOT = Path(__file__).resolve().parents[1]
 sys.path[:0] = [str(ROOT / "src"), str(Path(__file__).parent)]
 
-from fakes import COMPETITORS, FakeWubook, change_settings, data_folder, night, seed_nights  # before nicegui: it sets its folder
+from fakes import COMPETITORS, FakeWubook, change_settings, data_folder, seed_nights  # before nicegui: it sets its folder
 
 from nicegui import ui
 from nicegui.testing.user_simulation import user_simulation
@@ -369,6 +369,7 @@ class PagesTests(unittest.IsolatedAsyncioTestCase):
             await user.should_see("Relever une nuit pour 1 à 4 adultes")
             await user.should_see("toutes les 30 minutes")
             await user.should_see("chaque jour à 01:10")
+            await user.should_see("Lire les réservations dans le PMS")
             await user.should_not_see("fill_missing_price... DONE")
             user.find("Alertes et erreurs seulement").click()
             await user.should_see("fill_missing_price... DONE")
@@ -559,6 +560,8 @@ class PagesTests(unittest.IsolatedAsyncioTestCase):
         write_journal((1, "INFO", "yield_revenue... DONE"))
         async with self.user() as user:
             await user.open("/parametres/reglages")
+            await user.should_see("Stratégies de prix")
+            await user.should_see("A besoin du PMS.")
             await user.should_see(f"Avec 8{NBSP}hôtels suivis, un même prix est relevé tous les 5{NBSP}jours.")
             await user.should_see(f"Pour 1 à 4 adultes, chaque nuit est relevée toutes les 45{NBSP}heures.")
             user.find("Relever un prix toutes les").clear().type("20")
@@ -570,11 +573,14 @@ class PagesTests(unittest.IsolatedAsyncioTestCase):
             await until(lambda: user.notify.contains(f"1{NBSP}champ à corriger"))
             self.assertEqual(database.read_settings().minutes_releve, 10)
             user.find("Prix maximum").clear().type("450")
+            shown_select, = user.find(marker="strategies-affichees").elements
+            shown_select.set_value(["prevision"])
             user.find("Enregistrer").click()
             await until(lambda: user.notify.contains("L'automate les applique dans la minute."))
+        saved = database.read_settings()
         self.assertEqual(
-            (database.read_settings().minutes_releve, database.read_settings().minutes_adultes, database.read_settings().prix_max),
-            (20, 60, 450),
+            (saved.minutes_releve, saved.minutes_adultes, saved.prix_max, saved.strategie, saved.strategies_affichees),
+            (20, 60, 450, "v1", "prevision"),
         )
 
     async def test_a_failed_change_is_told(self):
@@ -629,6 +635,47 @@ class PagesTests(unittest.IsolatedAsyncioTestCase):
                 await until(lambda: user.notify.contains("Non téléchargé. WuBook a répondu : Trop de requêtes (code -10)."))
                 await user.should_see("Double économique")
                 self.assertEqual(len(database.read_rooms()), 3)
+
+    async def test_strategies_page(self):
+        async with self.user() as user:
+            await user.open("/strategies")
+            await user.should_see("Aucun calcul pour l'instant", retries=20)
+            await user.should_see("Il apparaîtra au prochain calcul de l'automate.")
+
+            self.seed()
+            nights = pd.date_range(TODAY, periods=3)
+            with patch.object(history, "_now", return_value=f"{TODAY:%Y-%m-%d} 14:30:00"):
+                history.save_strategies(pd.DataFrame([
+                    {"nuit": nights[0], "strategie": "v1", "base": None, "prix": 80.0, "raison": "Dans l'objectif"},
+                    {"nuit": nights[0], "strategie": "prevision", "base": 90.0, "prix": 90.0, "raison": "21 ch. attendues sur 25, +6 %"},
+                    {"nuit": nights[1], "strategie": "v1", "base": None, "prix": 84.0, "raison": "5 points au-dessus de l'objectif"},
+                    {"nuit": nights[1], "strategie": "prevision", "base": 78.0, "prix": 78.0, "raison": "16 ch. attendues sur 25, −4 %"},
+                    {"nuit": nights[2], "strategie": "v1", "base": None, "prix": 95.0, "raison": "Prix fixe"},
+                    {"nuit": nights[2], "strategie": "prevision", "base": None, "prix": None, "raison": "Pas assez de ventes récentes"},
+                ]))
+            data._snapshot = (0, None)
+
+            # Deux stratégies affichées (v1, prevision)
+            await user.open("/strategies")
+            await user.should_see("Stratégie appliquée : V1", retries=20)
+            await user.should_see(f"Calculé le {TODAY:%d/%m/%Y} à 14:30")
+            # Sur les 2 nuits avec tous les prix (nights[0] et nights[1]) : envoyé moyen = 80,00 €, V1 = 82,00 € (+2,00 €), Prévision = 84,00 € (+4,00 €).
+            await user.should_see(f"80,00{NBSP}€")
+            await user.should_see(f"+2,00{NBSP}€ face au prix envoyé")
+            await user.should_see(f"+4,00{NBSP}€ face au prix envoyé")
+            self.assertEqual([col["label"] for col in self.table(user).columns], ["Nuit", "Prix envoyé", "V1", "Prévision", "Concurrents"])
+            rows = self.table(user).rows
+            self.assertEqual([row["night"] for row in rows], [iso(0), iso(1), iso(2)])
+            self.assertEqual(rows[0]["price_prevision_text"], f"90,00{NBSP}€")
+            self.assertEqual(rows[0]["reason_prevision"], "21 ch. attendues sur 25, +6 %")
+            self.assertEqual(rows[0]["market_text"], "60 · 90 · 120")
+            self.assertEqual(rows[2]["price_prevision_text"], "–")
+
+            # Une seule stratégie affichée (prevision)
+            change_settings(strategies_affichees="prevision")
+            await user.open("/strategies")
+            await user.should_see("Stratégie appliquée : V1", retries=20)
+            self.assertEqual([col["label"] for col in self.table(user).columns], ["Nuit", "Prix envoyé", "Prévision", "Concurrents"])
 
 
 if __name__ == "__main__":
