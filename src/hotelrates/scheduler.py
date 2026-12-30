@@ -10,6 +10,8 @@ from . import veille_competitive
 from . import internetPrice
 from . import dispo
 from . import price
+from . import price_v2
+from . import pms
 from . import history
 from . import journal
 from . import nights
@@ -108,12 +110,23 @@ def read_my_prices(days):
 def yield_revenue():
     logger.info("yield_revenue...")
     # Toute erreur avant l'envoi arrête le cycle.
-    loaded = nights.load_nights(dispo.free_rooms())
+    loaded = nights.load_nights(dispo.free_rooms(), nights.read_closed_rooms())
     releves = history.public_prices(loaded.index[0], loaded.index[-1], adults=2)
     computed = price.calcul_prix(loaded, price.prix_concurrents(releves, loaded.index))
     internetPrice.send_prices(computed["prix"])
     history.save_my_nights(computed)
     logger.info("yield_revenue... DONE")
+
+
+@catch_exceptions
+def try_price_v2():
+    if not pms.configured():
+        return
+    logger.info("try_price_v2...")
+    stays = pms.update_stays()
+    saved = history.save_trial(price_v2.compute_trial())
+    logger.info(f"{stays} stay(s) read, {saved} trial night(s) saved")
+    logger.info("try_price_v2... DONE")
 
 
 @catch_exceptions
@@ -163,6 +176,7 @@ def plan_jobs():
     schedule.every(10).seconds.do(watch_requests)
     watch_settings()
     schedule.every(1).minutes.do(watch_settings)
+    schedule.every(60).minutes.do(try_price_v2)
 
 
 def run_due_jobs():

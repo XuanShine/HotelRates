@@ -15,7 +15,7 @@ from sqlmodel import select
 
 sys.path[:0] = [str(Path(__file__).resolve().parents[1] / "src"), str(Path(__file__).parent)]
 
-from fakes import COMPETITORS, captured_logs, change_settings, data_folder, fill_readings, night
+from fakes import COMPETITORS, captured_logs, change_settings, data_folder, fill_readings
 from hotelrates import database, history, price, scheduler, veille_competitive
 from hotelrates.limits import price_bounds
 from hotelrates.models import Hotel, Settings, TypeChambre
@@ -549,7 +549,7 @@ class SettingsTests(unittest.TestCase):
         first = {
             "watch_requests": 10, "watch_settings": 1, "yield_revenue": 10, "read_my_prices": 10,
             "update_oldest_price": 10, "fill_missing_price": (7, 13), "update_prices_by_adults": 30,
-            "find_price_today": "01:10",
+            "find_price_today": "01:10", "try_price_v2": 60,
         }
         self.assertEqual((self.jobs(), len(schedule.get_jobs())), (first, len(first)))
         adults_job, = [job for job in schedule.get_jobs() if scheduler._job_name(job.job_func) == "update_prices_by_adults"]

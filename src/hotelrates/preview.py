@@ -49,7 +49,7 @@ def compute():
         try:
             os.environ["DATA_DIR"] = folder
             fill_database()
-            loaded = nights.load_nights(dispo.free_rooms())
+            loaded = nights.load_nights(dispo.free_rooms(), nights.read_closed_rooms())
             releves = history.public_prices(loaded.index[0], loaded.index[-1], adults=2)
             computed = price.calcul_prix(loaded, price.prix_concurrents(releves, loaded.index))
             current = _current_prices(computed.index)

@@ -9,11 +9,11 @@ from datetime import datetime
 
 import pandas as pd
 from loguru import logger
-from sqlalchemy import func, insert
+from sqlalchemy import func, insert, inspect
 from sqlmodel import select
 
 from .database import my_hotel, open_session, open_to_read
-from .models import EtatNuit, MY_SOURCES, PrixHotel, WUBOOK, WUBOOK_READ
+from .models import EssaiV2, EtatNuit, MY_SOURCES, PrixHotel, WUBOOK, WUBOOK_READ
 from .paths import db_path
 
 CHEAPEST_WITHIN = pd.Timedelta(hours=24)
@@ -397,3 +397,57 @@ def backup():
     """Contenu d'une copie de la base, complète même si l'automate écrit au même moment."""
     with open_to_read() as connection:
         return connection.connection.driver_connection.serialize()
+
+
+def _opt_float(value):
+    return None if value is None or pd.isna(value) else float(value)
+
+
+def save_trial(trial):
+    """Enregistre l'essai V2 dans `essaiv2` (une ligne par nuit et par jour). Renvoie le nombre de lignes."""
+    if trial is None or trial.empty:
+        return 0
+    now = _now()
+    today = now[:10]
+    rows = [
+        {
+            "nuit": _day(night),
+            "jour": today,
+            "calcule_le": now,
+            "prix_v1": _opt_float(row.get("prix_v1")),
+            "prix_v2": _opt_float(row.get("prix_v2")),
+            "raison": str(row["raison"]),
+            "reserve": _opt_float(row.get("reserve")),
+            "vendable": _opt_float(row.get("vendable")),
+            "reserve_an": _opt_float(row.get("reserve_an")),
+            "prix_an": _opt_float(row.get("prix_an")),
+            "moins_cher": _opt_float(row.get("moins_cher")),
+            "median": _opt_float(row.get("median")),
+            "plus_cher": _opt_float(row.get("plus_cher")),
+            "maj": cell_text(row.get("maj")),
+        }
+        for night, row in trial.iterrows()
+    ]
+    with open_session() as session:
+        return session.connection().execute(insert(EssaiV2).prefix_with("OR REPLACE"), rows).rowcount
+
+
+def last_trial():
+    """Dernier essai V2 enregistré, nuits à partir d'aujourd'hui, triées par nuit."""
+    with open_to_read() as connection:
+        if not inspect(connection).has_table("essaiv2"):
+            return pd.DataFrame(columns=list(EssaiV2.model_fields))
+        latest = connection.execute(select(func.max(EssaiV2.calcule_le))).scalar()
+        if latest is None:
+            return pd.DataFrame(columns=list(EssaiV2.model_fields))
+        today = _day(pd.Timestamp.now().normalize())
+        statement = (
+            select(EssaiV2)
+            .where(EssaiV2.calcule_le == latest, EssaiV2.nuit >= today)
+            .order_by(EssaiV2.nuit)
+        )
+        return pd.read_sql_query(
+            statement,
+            connection,
+            parse_dates={"nuit": "%Y-%m-%d", "jour": "%Y-%m-%d", "calcule_le": "%Y-%m-%d %H:%M:%S"},
+        )

@@ -14,7 +14,7 @@ import pandas as pd
 ROOT = Path(__file__).resolve().parents[1]
 sys.path[:0] = [str(ROOT / "src"), str(Path(__file__).parent)]
 
-from fakes import COMPETITORS, FakeWubook, change_settings, data_folder, night, seed_nights  # before nicegui: it sets its folder
+from fakes import COMPETITORS, FakeWubook, change_settings, data_folder, seed_nights  # before nicegui: it sets its folder
 
 from nicegui import ui
 from nicegui.testing.user_simulation import user_simulation
@@ -615,6 +615,46 @@ class PagesTests(unittest.IsolatedAsyncioTestCase):
                 await until(lambda: user.notify.contains("Non téléchargé. WuBook a répondu : Trop de requêtes (code -10)."))
                 await user.should_see("Double économique")
                 self.assertEqual(len(database.read_rooms()), 3)
+
+    async def test_trial_v2_page(self):
+        async with self.user() as user:
+            await user.open("/essai-v2")
+            await user.should_see("Aucun essai pour l'instant", retries=20)
+            await user.should_see("PMS_URL")
+            await user.should_see("PMS_API_KEY")
+
+            nights = pd.date_range(TODAY, periods=3)
+            trial = pd.DataFrame([
+                {
+                    "prix_v1": 80.0, "prix_v2": 90.0, "raison": "5,0 ch. d'avance : vers le prix médian",
+                    "reserve": 12.0, "vendable": 36.0, "reserve_an": 7.0, "prix_an": 75.0,
+                    "moins_cher": 53.0, "median": 77.0, "plus_cher": 119.0, "maj": None,
+                },
+                {
+                    "prix_v1": 90.0, "prix_v2": 82.0, "raison": "2,0 ch. de retard : −5 % par chambre",
+                    "reserve": 7.0, "vendable": 36.0, "reserve_an": 13.4, "prix_an": 85.0,
+                    "moins_cher": 60.0, "median": 80.0, "plus_cher": 110.0, "maj": None,
+                },
+                {
+                    "prix_v1": 95.0, "prix_v2": float("nan"), "raison": "Règle manuelle : la V2 ne s'applique pas",
+                    "reserve": 5.0, "vendable": 36.0, "reserve_an": float("nan"), "prix_an": float("nan"),
+                    "moins_cher": float("nan"), "median": float("nan"), "plus_cher": float("nan"), "maj": "[95]",
+                },
+            ], index=nights)
+            with patch.object(history, "_now", return_value=f"{TODAY:%Y-%m-%d} 14:30:00"):
+                history.save_trial(trial)
+
+            await user.open("/essai-v2")
+            await user.should_see("Essai seulement : aucun prix V2 n'est envoyé à WuBook", retries=20)
+            await user.should_see(f"Calculé le {TODAY:%d/%m/%Y} à 14:30")
+            await user.should_see(f"85,00{NBSP}€")  # V1 moyen sur les 2 nuits comparables
+            await user.should_see(f"86,00{NBSP}€")  # V2 moyen sur les 2 nuits comparables
+            rows = self.table(user).rows
+            self.assertEqual([row["night"] for row in rows], [iso(0), iso(1), iso(2)])
+            self.assertEqual(rows[0]["diff_text"], f"+10,00{NBSP}€")
+            self.assertEqual(rows[0]["market_text"], "53 · 77 · 119")
+            self.assertEqual(rows[1]["booked_text"], "7 / 13,4 l'an passé")
+            self.assertEqual((rows[2]["v2_text"], rows[2]["diff_text"], rows[2]["market_text"]), ("–", "–", "–"))
 
 
 if __name__ == "__main__":

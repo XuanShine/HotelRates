@@ -24,6 +24,7 @@ PAGES = {
     "/analyse": ("Dashboard 2", "insights"),
     "/dashboard-3": ("Dashboard 3", "linear_scale"),
     "/prix": ("Prix", "sell"),
+    "/essai-v2": ("Essai V2", "science"),
     "/historique": ("Historique", "show_chart"),
     "/recuperer": ("Récupérer les prix", "cloud_download"),
     "/evenements": ("Événements", "event"),

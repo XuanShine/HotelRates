@@ -155,3 +155,43 @@ class Evenement(SQLModel, table=True):
     regle: str | None = None  # règle de prix proposée, au format de `maj` : [250, 500]. Jamais appliquée seule
     source: str | None = None  # page où vérifier les dates
     note: str | None = None
+
+
+class SejourPms(SQLModel, table=True):
+    """Une chambre réservée, lue dans le PMS, sans aucun nom de client."""
+
+    __tablename__ = "sejourpms"
+    __table_args__ = (PrimaryKeyConstraint("source", "reservation", "rang"), {"sqlite_with_rowid": False})
+
+    source: str = Field(primary_key=True)  # pms, ou wubook : annulations d'avant le PMS, importées une fois
+    reservation: int = Field(primary_key=True)
+    rang: int = Field(primary_key=True)  # 0, 1, 2… dans la réservation
+    chambre: str | None = None
+    chambre_2c: bool = False  # chambre du type vendu par l'automate (2C)
+    arrivee: str  # 2027-05-12
+    depart: str
+    reserve_le: str  # 2026-12-26 15:30:00, heure de Paris
+    annule_le: str | None = None
+    montant: float | None = None  # euros, pour tout le séjour
+
+
+class EssaiV2(SQLModel, table=True):
+    """Prix V1 et V2 d'une nuit, au dernier calcul de chaque jour."""
+
+    __tablename__ = "essaiv2"
+    __table_args__ = (PrimaryKeyConstraint("nuit", "jour"), {"sqlite_with_rowid": False})
+
+    nuit: str = Field(primary_key=True)  # 2027-05-12
+    jour: str = Field(primary_key=True)  # 2026-12-26
+    calcule_le: str  # 2026-12-26 15:30:00, heure de Paris
+    prix_v1: float | None = None  # dernier prix envoyé à WuBook
+    prix_v2: float | None = None  # jamais envoyé
+    raison: str
+    reserve: float | None = None
+    vendable: float | None = None
+    reserve_an: float | None = None
+    prix_an: float | None = None
+    moins_cher: float | None = None
+    median: float | None = None
+    plus_cher: float | None = None
+    maj: str | None = None
