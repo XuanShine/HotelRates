@@ -13,7 +13,7 @@ from sqlalchemy import func, insert, inspect
 from sqlmodel import select
 
 from .database import my_hotel, open_session, open_to_read
-from .models import BOOKING, EssaiV2, EtatNuit, MY_SOURCES, PrixHotel, WUBOOK, WUBOOK_READ
+from .models import BOOKING, EtatNuit, MY_SOURCES, PrixHotel, PrixStrategie, WUBOOK, WUBOOK_READ
 from .paths import db_path
 
 CHEAPEST_WITHIN = pd.Timedelta(hours=24)
@@ -428,48 +428,43 @@ def _opt_float(value):
     return None if value is None or pd.isna(value) else float(value)
 
 
-def save_trial(trial):
-    """Enregistre l'essai V2 dans `essaiv2` (une ligne par nuit et par jour). Renvoie le nombre de lignes."""
-    if trial is None or trial.empty:
+@never_blocks
+def save_strategies(table):
+    """Enregistre les prix des stratégies dans `prixstrategie` (une ligne par nuit, stratégie et jour)."""
+    if table is None or table.empty:
         return 0
     now = _now()
     today = now[:10]
     rows = [
         {
-            "nuit": _day(night),
+            "nuit": _day(row.nuit),
+            "strategie": str(row.strategie),
             "jour": today,
             "calcule_le": now,
-            "prix_v1": _opt_float(row.get("prix_v1")),
-            "prix_v2": _opt_float(row.get("prix_v2")),
-            "raison": str(row["raison"]),
-            "reserve": _opt_float(row.get("reserve")),
-            "vendable": _opt_float(row.get("vendable")),
-            "reserve_an": _opt_float(row.get("reserve_an")),
-            "prix_an": _opt_float(row.get("prix_an")),
-            "moins_cher": _opt_float(row.get("moins_cher")),
-            "median": _opt_float(row.get("median")),
-            "plus_cher": _opt_float(row.get("plus_cher")),
-            "maj": cell_text(row.get("maj")),
+            "base": _opt_float(row.base),
+            "prix": _opt_float(row.prix),
+            "raison": str(row.raison),
         }
-        for night, row in trial.iterrows()
+        for row in table.itertuples(index=False)
     ]
     with open_session() as session:
-        return session.connection().execute(insert(EssaiV2).prefix_with("OR REPLACE"), rows).rowcount
+        return session.connection().execute(insert(PrixStrategie).prefix_with("OR REPLACE"), rows).rowcount
 
 
-def last_trial():
-    """Dernier essai V2 enregistré, nuits à partir d'aujourd'hui, triées par nuit."""
+def last_strategies():
+    """Dernier calcul enregistré des stratégies, nuits à partir d'aujourd'hui, triées par nuit."""
+    columns = list(PrixStrategie.model_fields)
     with open_to_read() as connection:
-        if not inspect(connection).has_table("essaiv2"):
-            return pd.DataFrame(columns=list(EssaiV2.model_fields))
-        latest = connection.execute(select(func.max(EssaiV2.calcule_le))).scalar()
+        if not inspect(connection).has_table("prixstrategie"):
+            return pd.DataFrame(columns=columns)
+        latest = connection.execute(select(func.max(PrixStrategie.calcule_le))).scalar()
         if latest is None:
-            return pd.DataFrame(columns=list(EssaiV2.model_fields))
+            return pd.DataFrame(columns=columns)
         today = _day(pd.Timestamp.now().normalize())
         statement = (
-            select(EssaiV2)
-            .where(EssaiV2.calcule_le == latest, EssaiV2.nuit >= today)
-            .order_by(EssaiV2.nuit)
+            select(PrixStrategie)
+            .where(PrixStrategie.calcule_le == latest, PrixStrategie.nuit >= today)
+            .order_by(PrixStrategie.nuit, PrixStrategie.strategie)
         )
         return pd.read_sql_query(
             statement,

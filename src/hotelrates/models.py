@@ -10,6 +10,7 @@ WUBOOK = "wubook"  # source de mon prix envoyé à WuBook, pour 2 adultes
 WUBOOK_READ = "wubook-lu"  # source de mon prix lu dans WuBook, pour 1 à 4 adultes, dans les types de chambres choisis page « Synchro WuBook »
 BOOKING = "booking"  # source de mon prix public lu sur la page Booking de mon hôtel, pour 1 à 4 adultes
 MY_SOURCES = (WUBOOK, WUBOOK_READ)  # les autres sources donnent des prix publics
+STRATEGIES = {"v1": "V1", "prevision": "Prévision"}
 
 
 class PrixHotel(SQLModel, table=True):
@@ -103,6 +104,7 @@ class Settings(SQLModel, table=True):
         CheckConstraint("minutes_releve > 0 AND minutes_prix_manquant > 0 AND minutes_adultes > 0 AND minutes_calcul > 0", name="minutes_positives"),
         CheckConstraint("heure_ce_soir GLOB '[01][0-9]:[0-5][0-9]' OR heure_ce_soir GLOB '2[0-3]:[0-5][0-9]'", name="heure_valide"),
         CheckConstraint("prix_min > 0 AND prix_min < prix_max", name="prix_min_sous_prix_max"),
+        CheckConstraint("strategie IN ('v1', 'prevision')", name="strategie_connue"),
     )
 
     id: int = Field(default=1, primary_key=True)
@@ -115,6 +117,14 @@ class Settings(SQLModel, table=True):
     minutes_calcul: int = 10  # entre deux calculs de mes prix, envoyés à WuBook
     prix_min: float = 45  # ce qui part vers WuBook est toujours entre ces deux prix, en euros
     prix_max: float = 600
+    strategie: str = "v1"  # stratégie appliquée : ses prix partent vers WuBook
+    strategies_affichees: str = "v1,prevision"  # stratégies comparées sur la page Stratégies
+
+    @property
+    def shown_strategies(self):
+        """Clés des stratégies affichées, dans l'ordre de STRATEGIES."""
+        chosen = {key.strip() for key in (self.strategies_affichees or "").split(",")}
+        return [key for key in STRATEGIES if key in chosen]
 
 
 class TypeChambre(SQLModel, table=True):
@@ -177,23 +187,16 @@ class SejourPms(SQLModel, table=True):
     montant: float | None = None  # euros, pour tout le séjour
 
 
-class EssaiV2(SQLModel, table=True):
-    """Prix V1 et V2 d'une nuit, au dernier calcul de chaque jour."""
+class PrixStrategie(SQLModel, table=True):
+    """Prix calculé par chaque stratégie pour une nuit, au dernier calcul de chaque jour."""
 
-    __tablename__ = "essaiv2"
-    __table_args__ = (PrimaryKeyConstraint("nuit", "jour"), {"sqlite_with_rowid": False})
+    __tablename__ = "prixstrategie"
+    __table_args__ = (PrimaryKeyConstraint("nuit", "strategie", "jour"), {"sqlite_with_rowid": False})
 
     nuit: str = Field(primary_key=True)  # 2027-05-12
+    strategie: str = Field(primary_key=True)  # v1, prevision
     jour: str = Field(primary_key=True)  # 2026-12-26
     calcule_le: str  # 2026-12-26 15:30:00, heure de Paris
-    prix_v1: float | None = None  # dernier prix envoyé à WuBook
-    prix_v2: float | None = None  # jamais envoyé
+    base: float | None = None  # prix avant la règle de la nuit ; vide pour la V1
+    prix: float | None = None
     raison: str
-    reserve: float | None = None
-    vendable: float | None = None
-    reserve_an: float | None = None
-    prix_an: float | None = None
-    moins_cher: float | None = None
-    median: float | None = None
-    plus_cher: float | None = None
-    maj: str | None = None

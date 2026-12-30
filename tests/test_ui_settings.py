@@ -6,6 +6,8 @@ import unittest
 from pathlib import Path
 from unittest.mock import patch
 
+import pandas as pd
+
 sys.path[:0] = [str(Path(__file__).resolve().parents[1] / "src"), str(Path(__file__).parent)]
 
 from fakes import COMPETITORS, FakeWubook, data_folder, night
@@ -27,6 +29,7 @@ F1 = {
 OTHER = {
     "jours_suivis": 60.0, "jours_vente": 365.0, "minutes_releve": 15.0, "minutes_prix_manquant": 20.0, "minutes_adultes": 45.0,
     "heure_ce_soir": "02:30", "minutes_calcul": 30.0, "prix_min": 49.5, "prix_max": 500.0,
+    "strategie": "v1", "strategies_affichees": ["prevision", "v1"],
 }
 
 
@@ -133,14 +136,50 @@ class SettingsPagesTests(unittest.TestCase):
 
     def test_other_settings(self):
         settings.save_settings(OTHER)
-        self.assertEqual(database.read_settings(), Settings(**OTHER))
+        expected = OTHER | {"strategies_affichees": "v1,prevision"}
+        self.assertEqual(database.read_settings(), Settings(**expected))
+        self.assertEqual(database.read_settings().shown_strategies, ["v1", "prevision"])
         self.assertIsInstance(database.read_settings().minutes_calcul, int)
         self.assertIsInstance(database.read_settings().minutes_adultes, int)
         wrong = self.refused(settings.save_settings, OTHER | {
             "minutes_calcul": 4, "minutes_releve": None, "minutes_adultes": 4, "heure_ce_soir": "", "jours_suivis": 701, "jours_vente": 800,
+            "strategie": "inconnue", "strategies_affichees": [],
         })
-        self.assertEqual(set(wrong), {"minutes_calcul", "minutes_releve", "minutes_adultes", "heure_ce_soir", "jours_suivis", "jours_vente"})
+        self.assertEqual(set(wrong), {
+            "minutes_calcul", "minutes_releve", "minutes_adultes", "heure_ce_soir", "jours_suivis", "jours_vente",
+            "strategie", "strategies_affichees",
+        })
+        self.assertEqual(wrong["strategie"], "À remplir")
+        self.assertEqual(wrong["strategies_affichees"], "En choisir au moins une")
         self.assertEqual(self.refused(settings.save_settings, OTHER | {"prix_min": 500}), {"prix_max": "Doit dépasser le prix minimum"})
+
+    def test_strategy_settings_and_refusal_without_prevision_prices(self):
+        # Passage de v1 à prevision refusé sans aucun prix Prévision dans les 30 prochaines nuits.
+        refusal = self.refused(settings.save_settings, OTHER | {"strategie": "prevision"})
+        self.assertEqual(
+            refusal,
+            {
+                "strategie": (
+                    "Aucun prix « Prévision » calculé pour l'instant : "
+                    "vérifier PMS_URL et PMS_API_KEY dans le fichier .env, puis attendre le prochain calcul"
+                )
+            },
+        )
+        # Même avec des prix Prévision au-delà de 30 jours ou NaN dans les 30 jours : toujours refusé.
+        today = pd.Timestamp.now().normalize()
+        history.save_strategies(pd.DataFrame([
+            {"nuit": today + pd.Timedelta(days=1), "strategie": "prevision", "base": None, "prix": None, "raison": "Pas assez de ventes récentes"},
+            {"nuit": today + pd.Timedelta(days=40), "strategie": "prevision", "base": 80.0, "prix": 80.0, "raison": "ok"},
+        ]))
+        self.assertIn("strategie", self.refused(settings.save_settings, OTHER | {"strategie": "prevision"}))
+
+        # Dès qu'au moins une des 30 prochaines nuits a un prix Prévision : accepté, et les deux réglages sont relus.
+        history.save_strategies(pd.DataFrame([
+            {"nuit": today + pd.Timedelta(days=2), "strategie": "prevision", "base": 85.0, "prix": 85.0, "raison": "ok"},
+        ]))
+        settings.save_settings(OTHER | {"strategie": "prevision", "strategies_affichees": ["prevision"]})
+        saved = database.read_settings()
+        self.assertEqual((saved.strategie, saved.strategies_affichees, saved.shown_strategies), ("prevision", "prevision", ["prevision"]))
 
     @unittest.skipIf(os.geteuid() == 0, "root writes everywhere")
     def test_a_protected_folder_is_told(self):

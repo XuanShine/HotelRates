@@ -167,6 +167,54 @@ class SnapshotTests(unittest.TestCase):
         self.assertEqual(calc_2, {n: self.snapshot.price_with_rule(n, rule) for n, rule in self.snapshot.nights["rule"].items()})
         self.assertIsNone(calc_2[day(3)])
 
+    def test_prevision_rule_preview_and_calculated_prices(self):
+        change_settings(strategie="prevision")
+        history.save_strategies(pd.DataFrame([
+            {"nuit": day(0), "strategie": "prevision", "base": 100.0, "prix": 100.0, "raison": "ok"},
+            {"nuit": day(1), "strategie": "prevision", "base": 80.0, "prix": 100.0, "raison": "ok"},
+            {"nuit": day(2), "strategie": "prevision", "base": 100.0, "prix": 375.0, "raison": "Mon échelle de prix"},
+            {"nuit": day(3), "strategie": "prevision", "base": 100.0, "prix": None, "raison": "Prix gardé par ma règle"},
+            {"nuit": day(4), "strategie": "prevision", "base": None, "prix": None, "raison": "Pas assez de ventes récentes"},
+        ]))
+        snapshot = data.read_snapshot(fresh=True)
+        self.assertEqual(snapshot.strategy, "prevision")
+        self.assertEqual(snapshot.price_with_rule(day(0), ""), 100.0)
+        self.assertEqual(snapshot.price_with_rule(day(0), "10"), 110.0)
+        self.assertEqual(snapshot.price_with_rule(day(0), "-80"), 45.0)  # borné à prix_min
+        self.assertEqual(snapshot.price_with_rule(day(0), "[95]"), 95.0)
+        self.assertIsNone(snapshot.price_with_rule(day(0), "non"))
+        self.assertIsNone(snapshot.price_with_rule(day(4), ""))  # pas de base -> None
+        self.assertEqual(snapshot.price_with_rule(day(4), "[95]"), 95.0)  # prix fixe fonctionne sans base
+        # Pour 1, 3 ou 4 adultes : {} car Prévision ne calcule que pour 2 adultes.
+        rows = [{"releve_le": pd.Timestamp("2026-12-20 08:00:00"), "nuit": day(0), "hotel": comp, "prix": 120.0, "source": "xotelo", "adulte": 3} for comp in COMPETITORS]
+        self.assertEqual(data.calculated_prices(snapshot, 3, pd.DataFrame(rows)), {})
+        calc_2 = data.calculated_prices(snapshot, 2, pd.DataFrame())
+        self.assertEqual(calc_2[day(0)], 100.0)
+        self.assertEqual(calc_2[day(1)], 100.0)  # base 80 + 25 %
+        self.assertIsNone(calc_2[day(3)])
+        self.assertIsNone(calc_2[day(4)])
+
+    def test_read_strategies_joins_sent_and_competitors(self):
+        empty = data.read_strategies()
+        self.assertTrue(empty["nights"].empty)
+        self.assertEqual((empty["applied"], empty["shown"]), ("v1", ["v1", "prevision"]))
+
+        with patch.object(history, "_now", return_value=f"{TODAY:%Y-%m-%d} 14:30:00"):
+            history.save_strategies(pd.DataFrame([
+                {"nuit": day(0), "strategie": "v1", "base": None, "prix": 45.0, "raison": "95 points sous l'objectif"},
+                {"nuit": day(0), "strategie": "prevision", "base": 82.0, "prix": 82.0, "raison": "20 ch. attendues sur 25, +4 %"},
+                {"nuit": day(1), "strategie": "v1", "base": None, "prix": 100.0, "raison": "Dans l'objectif"},
+                {"nuit": day(1), "strategie": "prevision", "base": None, "prix": None, "raison": "Pas assez de ventes récentes"},
+            ]))
+        payload = data.read_strategies()
+        self.assertEqual(payload["computed_at"], pd.Timestamp(f"{TODAY:%Y-%m-%d} 14:30:00"))
+        nights = payload["nights"]
+        self.assertEqual(list(nights.index), [day(0), day(1)])
+        self.assertEqual((nights.loc[day(0), "sent"], nights.loc[day(0), "low"], nights.loc[day(0), "median"], nights.loc[day(0), "high"]), (45.0, 60.0, 90.0, 120.0))
+        self.assertEqual((nights.loc[day(0), "price_v1"], nights.loc[day(0), "price_prevision"]), (45.0, 82.0))
+        self.assertEqual(nights.loc[day(0), "reason_prevision"], "20 ch. attendues sur 25, +4 %")
+        self.assertTrue(pd.isna(nights.loc[day(1), "price_prevision"]))
+
 
 class UpdateRequestTests(unittest.TestCase):
     def test_a_request_is_stored(self):
@@ -450,6 +498,23 @@ class ChartTests(unittest.TestCase):
         tip = charts.years(nights, "LaPoste")["series"][0]["data"][0]["tip"]
         for text in ("mer. 12 mai 2027, Festival", f"320{NBSP}€", "mer. 13 mai 2026, Festival 2026", f"280{NBSP}€"):
             self.assertIn(text, tip)
+
+    def test_strategies_chart(self):
+        nights = pd.DataFrame({
+            "sent": [80.0, 90.0],
+            "price_v1": [80.0, 88.0],
+            "price_prevision": [85.0, None],
+            "median": [90.0, 95.0],
+            "event": ["", "Festival"],
+        }, index=pd.date_range("2026-12-26", periods=2))
+        options = charts.strategies(nights, ["v1", "prevision"])
+        names = [series.get("name") for series in options["series"]]
+        self.assertEqual(names, ["Prix envoyé", "V1", "Prévision", "Concurrents, médiane", None])
+        self.assertEqual(options["series"][0]["z"], 5)
+        self.assertEqual(options["series"][1]["lineStyle"]["color"], "#c2701c")
+        self.assertEqual(options["series"][2]["lineStyle"]["color"], "#6d5bd0")
+        self.assertIn("Prévision", options["series"][0]["data"][0]["tip"])
+        self.assertEqual(len(charts.strategies_legend(["prevision"])), 4)
 
 
 class FormatTests(unittest.TestCase):

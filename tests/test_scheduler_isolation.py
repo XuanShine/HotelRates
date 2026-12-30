@@ -99,6 +99,7 @@ class YieldRevenueTests(unittest.TestCase):
         self.assertNotIn(night(3), sent)  # non is not sent
         self.assertIn(night(0), sent)
         self.assertFalse(history.my_prices().empty)
+        self.assertFalse(history.last_strategies().empty)
 
     def test_a_refusal_stops_the_cycle_and_is_logged(self):
         for method in ("fetch_rooms_values", "update_plan_prices"):
@@ -150,7 +151,7 @@ class YieldRevenueTests(unittest.TestCase):
             database.save_choices([target], maj="[95]", note="Festival")
             return real(releves, nuits, maintenant)
 
-        with patch.object(scheduler.price, "prix_concurrents", side_effect=during), captured_logs():
+        with patch.object(price, "prix_concurrents", side_effect=during), captured_logs():
             scheduler.yield_revenue()
         choice = database.read_choices()[target.strftime("%Y-%m-%d")]
         self.assertEqual((choice.maj, choice.note), ("[95]", "Festival"))
@@ -251,12 +252,11 @@ class RequestTests(unittest.TestCase):
         self.assertFalse(any("UPDATE_GO" in line for line in logs), logs)
 
 
-class TryPriceV2Tests(unittest.TestCase):
+class ReadStaysTests(unittest.TestCase):
     def setUp(self):
         self.enterContext(data_folder())
         self.wubook = self.enterContext(FakeWubook(free_rooms=32))
         database.fill_database()
-        change_settings(jours_vente=5)
         pms._last_full = None
 
     def tearDown(self):
@@ -264,9 +264,8 @@ class TryPriceV2Tests(unittest.TestCase):
 
     def test_without_key_does_nothing(self):
         with patch.dict(os.environ, PMS_URL="", PMS_API_KEY=""), captured_logs() as logs:
-            scheduler.try_price_v2()
+            scheduler.read_stays()
         self.assertEqual(logs, [])
-        self.assertTrue(history.last_trial().empty)
         self.assertEqual(self.wubook.updates, [])
 
     def test_pms_failure_is_logged_and_sends_nothing(self):
@@ -275,22 +274,19 @@ class TryPriceV2Tests(unittest.TestCase):
             patch.object(pms, "update_stays", side_effect=RuntimeError("PMS en panne")),
             captured_logs() as logs,
         ):
-            scheduler.try_price_v2()
-        self.assertTrue(any("try_price_v2... FAILED" in line for line in logs), logs)
+            scheduler.read_stays()
+        self.assertTrue(any("read_stays... FAILED" in line for line in logs), logs)
         self.assertEqual(self.wubook.updates, [])
 
-    def test_successful_trial_never_updates_wubook(self):
-        nights = calendar(5)
-        fill_readings(nights, COMPETITORS, [60, 70, 80, 90, 100, 110, 120])
+    def test_successful_read_logs_stay_count_and_never_updates_wubook(self):
         with (
             patch.dict(os.environ, PMS_URL="https://pms.example/api/v1", PMS_API_KEY="secret-key"),
-            patch.object(pms, "update_stays", return_value=0),
-            patch.object(pms, "rooms_on_sale", return_value=pd.Series(36.0, index=nights)),
+            patch.object(pms, "update_stays", return_value=42),
             captured_logs() as logs,
         ):
-            scheduler.try_price_v2()
-        self.assertIn("INFO try_price_v2... DONE\n", logs)
-        self.assertEqual(len(history.last_trial()), 5)
+            scheduler.read_stays()
+        self.assertIn("INFO 42 stay(s) read\n", logs)
+        self.assertIn("INFO read_stays... DONE\n", logs)
         self.assertEqual(self.wubook.updates, [])
 
 

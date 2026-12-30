@@ -1,12 +1,15 @@
 # Comment le prix d'une nuit est calculé
 
-Ce document décrit les algorithmes de prix de HotelRates : celui en service, celui à l'essai, et ceux gardés pour plus tard. Il explique aussi pourquoi chacun a été choisi ou écarté.
+Ce document décrit les algorithmes de prix de HotelRates : les deux stratégies en service, V1 et Prévision, et ceux écartés ou gardés pour plus tard. Il explique aussi pourquoi.
+
+**La stratégie appliquée se choisit dans Paramètres, Autres paramètres.** Ses prix partent vers WuBook. La page « Stratégies » compare les stratégies affichées, sans rien envoyer.
 
 | Algorithme | Idée | État |
 |---|---|---|
-| **V1** | Un objectif de remplissage identique toute l'année, puis une place dans les prix des concurrents | En service : c'est lui qui envoie les prix |
+| **V1** | Un objectif de remplissage identique toute l'année, puis une place dans les prix des concurrents | **En service**, appliquée par défaut |
+| **Prévision** | Les prix vendus ces 8 dernières semaines, ajustés à la saison, puis au nombre de chambres attendues | **En service**, à choisir dans les paramètres |
 | **A. Paliers** | En retard sur l'an passé : le moins cher des concurrents. Sinon : le prix de l'an passé, augmenté de l'avance | Écarté |
-| **B. Glissant** | Comme A, mais le prix bouge peu à peu, chambre par chambre | **À l'essai** (V2) : calculé, jamais envoyé |
+| **B. Glissant** | Comme A, mais le prix bouge peu à peu, chambre par chambre | Essayé (V2), puis remplacé par Prévision |
 | **C. Marché corrigé** | B, avec un prix de l'an passé corrigé par l'évolution des concurrents | Possible à partir de décembre 2027 |
 
 Les montants des exemples sont inventés. Le dépôt est public : aucun vrai chiffre de l'hôtel n'est écrit ici.
@@ -48,6 +51,80 @@ Code : `src/hotelrates/price.py`, fonctions `evaluer_performance_booking` et `ca
 - Il est trop haut : presque toutes les nuits sont jugées « en retard », même celles qui finissent pleines. Le prix reste alors collé au moins cher.
 - Il ne sait pas à quel prix l'hôtel se vendait l'an dernier.
 
+## Prévision : les ventes récentes et les chambres attendues (en service)
+
+Code : `src/hotelrates/prevision.py`. Les séjours viennent du PMS (`src/hotelrates/pms.py`), lus toutes les heures, sans aucun nom de client.
+
+### Le calcul
+
+**1. La part habituelle.** Pour chaque vente des 8 dernières semaines, on divise le prix payé par celui des concurrents : 60 € quand leur prix médian est de 80 €, cela fait 75 %. On garde la part médiane des ventes faites vers le même J-x (entre la moitié du délai et 1,6 fois le délai, plus 2 jours), le dimanche à part. Elle ne dépasse jamais 100 %.
+
+**2. Le prix de départ** = la moyenne de deux repères :
+
+- la part habituelle × le niveau des concurrents **autour de la nuit** (7 nuits avant, 7 nuits après) : c'est la saison ;
+- la part habituelle × le prix médian des concurrents **cette nuit-là** : c'est l'événement ou le week-end.
+
+**3. Les chambres attendues** = les chambres déjà prises + celles qui arrivent d'habitude entre ce J-x et l'arrivée. Ce nombre est la moyenne de deux mesures : les 8 dernières semaines, et l'an passé à la même période (±14 jours). Le dimanche est compté à part.
+
+**4. L'ajustement** : +2 % par chambre attendue au-dessus de 72 % de remplissage, −2 % par chambre en dessous.
+
+**5. Les limites** : jamais sous le concurrent le moins cher de la nuit, puis entre le prix minimum et le prix maximum des paramètres.
+
+**6. La règle de la nuit** (colonne `maj`) s'applique comme pour la V1 : un nombre ajoute ou retire ce pourcentage, une échelle ou un prix fixe remplacent le calcul, `non` garde le prix en place.
+
+### Exemple
+
+Hôtel de 30 chambres en vente, à J-14.
+
+| Étape | Calcul | Résultat |
+|---|---|---|
+| Part habituelle | ventes récentes à 75 % du prix des concurrents | 75 % |
+| Repère de saison | 75 % × 80 € | 60 € |
+| Repère de la nuit | 75 % × 96 € (petit événement) | 72 € |
+| Prix de départ | moyenne de 60 et 72 € | 66 € |
+| Chambres attendues | 12 prises + 13 à venir | 25 |
+| Remplissage normal | 72 % de 30 | 21,6 |
+| Ajustement | 3,4 chambres de plus × 2 % | +6,8 % |
+| **Prix** | 66 € × 1,068 | **70,49 €** |
+
+### Les réglages
+
+Ce sont les constantes en haut de `prevision.py`.
+
+| Constante | Valeur | Si on l'augmente |
+|---|---|---|
+| `WEEKS` | 8 semaines | le repère est plus stable, mais réagit moins vite |
+| `MIN_SALES` | 8 ventes | le calcul prend plus souvent des ventes à d'autres délais |
+| `PRICE_PER_ROOM` | 2 % | le prix bouge plus fort avec le remplissage attendu |
+| `NORMAL_OCCUPANCY` | 72 % | le prix baisse partout |
+| `HIGHEST_SHARE` | 100 % | le prix de départ peut dépasser celui des concurrents |
+| `OLDEST_READING` | 60 jours | des prix de concurrents plus anciens comptent pour les nuits passées |
+
+### Quand elle ne donne pas de prix
+
+La raison est écrite sur la page « Stratégies ». Il manque :
+
+- assez de prix concurrents (même règle que la V1 : 3 au moins) ;
+- 8 ventes dans les 8 dernières semaines ;
+- les chambres libres, ou les séjours du PMS.
+
+**Si Prévision est appliquée, la nuit garde alors son prix en place dans WuBook.** Elle ne repasse pas toute seule à la V1 : le prix sauterait d'une stratégie à l'autre.
+
+Si le PMS ne répond pas, le calcul continue avec les derniers séjours lus. Les chambres libres viennent toujours de WuBook.
+
+### Pourquoi elle
+
+Rejouée sur 514 nuits passées, chaque réservation à sa vraie date, elle fait mieux que la V1 et que la V2 « Glissant ». Elle ne bat pas les prix réels de l'époque, et ce test ne dit pas comment les clients réagiraient vraiment à d'autres prix.
+
+Une première version prenait le prix des 8 dernières semaines tel quel, moyenné avec 80 % du médian des concurrents. Elle avait une saison de retard : trop chère en octobre, trop basse en mai. D'où la part habituelle, qui suit les concurrents.
+
+### Limites connues
+
+- Les 8 dernières semaines reflètent aussi la stratégie appliquée à ce moment-là.
+- Pour les nuits lointaines, il y a peu de ventes au même délai : le prix suit surtout les concurrents.
+- Un groupe en option compte comme occupé, car WuBook a déjà retiré ses chambres de la vente.
+- Les prix des concurrents relevés très tôt sont souvent plus hauts que les derniers : le prix des nuits lointaines suit ce biais.
+
 ## Ce que A, B et C ont en commun
 
 Ils comparent la nuit à l'an passé, au lieu d'un objectif fixe.
@@ -83,9 +160,9 @@ S'il y a moins de 15 ventes, on élargit à 21 puis à 28 jours autour, puis à 
 - **Il brade un hôtel presque plein.** À J-1, avec 31 chambres réservées contre 33 l'an passé, il passe au prix le moins cher alors qu'il ne reste que 5 chambres.
 - **Il monte trop peu pendant un événement.** Il ne regarde pas les autres concurrents.
 
-## B. Glissant (la V2 à l'essai)
+## B. Glissant (la V2, remplacée par Prévision)
 
-Code : `src/hotelrates/price_v2.py`, fonction `sliding_price`. Les séjours viennent du PMS (`src/hotelrates/pms.py`).
+Codé et calculé à blanc fin décembre 2026, jamais envoyé à WuBook. Le code a été retiré le 30/12/2026 ; cette description suffit pour le refaire.
 
 ### Le calcul
 
@@ -105,7 +182,7 @@ Code : `src/hotelrates/price_v2.py`, fonction `sliding_price`. Les séjours vien
 **4. La règle de la nuit** (colonne `maj`) s'applique ensuite.
 
 - Un nombre, comme `10` ou `-15`, ajoute ou retire ce pourcentage.
-- Une échelle, un prix fixe ou `non` restent prioritaires : la V2 ne donne alors aucun prix.
+- Une échelle, un prix fixe ou `non` restent prioritaires : B ne donne alors aucun prix.
 
 **5. Les bornes** : le résultat reste entre le prix minimum et le prix maximum des paramètres.
 
@@ -136,8 +213,6 @@ D'autres situations :
 
 ### Les réglages
 
-Ce sont les constantes en haut de `price_v2.py`.
-
 | Constante | Valeur | Si on l'augmente |
 |---|---|---|
 | `DROP_PER_ROOM` | 5 % | le prix rejoint plus vite le moins cher en cas de retard |
@@ -149,9 +224,9 @@ Ce sont les constantes en haut de `price_v2.py`.
 
 Les 5 % par chambre ont été choisis le 29/12/2026. À 10 %, le prix rejoindrait le moins cher deux fois plus vite, donc plus près de A.
 
-### Sans prix V2
+### Quand B ne donne pas de prix
 
-La V2 ne devine rien. Elle ne donne aucun prix, et la page en dit la raison, s'il manque :
+B ne devine rien. Il ne donne aucun prix s'il manque :
 
 - assez de prix concurrents (même règle que la V1 : 3 au moins) ;
 - le remplissage ou un prix comparable de l'an passé ;
@@ -170,43 +245,32 @@ Le prix de l'an passé vieillit : si tous les concurrents ont monté de 10 % en 
 
 ## Autres pistes
 
-- **Fêtes et événements : à régler avant de mettre la V2 en service.** 364 jours plus tôt, Pâques, un pont ou un salon ne tombent pas à la même date. On pourrait comparer un salon au même salon, avec la table `evenement`. Non décidé.
+- **Fêtes et événements.** A, B, C et une partie des chambres attendues de Prévision regardent 364 jours plus tôt : Pâques, un pont ou un salon n'y tombent pas à la même date. On pourrait comparer un salon au même salon, avec la table `evenement`. Non décidé.
 - **Prudence loin de l'arrivée.** Avant J-14, les réservations déjà reçues prévoient mal le remplissage final. On pourrait réduire l'effet de l'écart quand la nuit est loin.
 - **Vitesse des réservations.** Regarder les chambres vendues ces 3 derniers jours, pour réagir plus vite à une demande soudaine.
 - **Plusieurs années.** Avec deux ou trois ans d'historique, faire la moyenne des années au lieu d'une seule.
 - **Durée minimale de séjour.** Demander 2 nuits quand l'avance est forte, au lieu de seulement monter le prix.
 
-## L'essai de la V2
+## Comparer les stratégies
 
-La tâche `try_price_v2` de l'automate passe toutes les heures :
-
-1. elle lit les séjours dans le PMS, en lecture seule et sans aucun nom de client ;
-2. elle calcule le prix V2 de chaque nuit ;
-3. elle l'enregistre dans la table `essaiv2`, à côté du dernier prix V1 envoyé.
-
-Pour la lancer sans attendre : `python -m hotelrates.price_v2`.
-
-**Rien n'est envoyé à WuBook.** La page « Essai V2 » montre les deux prix et la raison de chacun. Une ligne est gardée par nuit et par jour.
-
-### Comment juger l'essai
+À chaque calcul, l'automate enregistre le prix des deux stratégies dans la table `prixstrategie` : une ligne par nuit, par stratégie et par jour. Seuls les prix de la stratégie appliquée partent vers WuBook. `python -m hotelrates.preview` montre ce qui partirait, sans rien envoyer.
 
 Après 3 à 4 semaines, regarder les nuits passées :
 
-1. **Les nuits où la V2 était plus chère.** Se sont-elles bien remplies quand même ? Si oui, la V1 vendait trop bas.
-2. **Les nuits où la V2 était moins chère.** Sont-elles restées vides ? Si oui, la V1 vendait trop haut.
-3. **Les sauts de prix.** La V2 doit bouger peu à peu d'un jour à l'autre.
-4. **Les prix surprenants.** Lire la raison, et vérifier le prix de l'an passé et les concurrents de la nuit.
+1. **Les nuits où Prévision était plus chère.** Se sont-elles bien remplies quand même ? Si oui, la V1 vendait trop bas.
+2. **Les nuits où Prévision était moins chère.** Sont-elles restées vides ? Si oui, la V1 vendait trop haut.
+3. **Les prix surprenants.** Lire la raison, puis vérifier les concurrents de la nuit.
 
-**Limite :** l'essai ne dit pas combien de clients auraient accepté le prix V2, puisqu'ils ont vu le prix V1. Seule une mise en service progressive le montrera, par exemple avec un écart limité à 15 % autour de la V1.
+**Limite :** cette comparaison ne dit pas combien de clients auraient accepté l'autre prix, puisqu'ils ne l'ont pas vu. Pour le savoir, il faut appliquer chaque stratégie à tour de rôle, une semaine sur deux, pendant plusieurs mois.
 
-## Limites connues de la V2
+## Limites connues de B
 
 - Elle ne connaît qu'une seule année. Si l'an dernier était mauvais ou inhabituel, elle le prend quand même pour repère.
-- **Elle est trop basse pendant les événements.** Constat du premier essai, le 29/12/2026 : pour les nuits de salon encore lointaines, la V2 est bien moins chère que la V1. Trois causes :
+- **Elle est trop basse pendant les événements.** Constat du 29/12/2026 : pour les nuits de salon encore lointaines, elle est bien moins chère que la V1. Trois causes :
   - le salon ne tombe pas à la même date que l'an passé, et la moyenne sur 4 semaines efface son prix ;
   - sans avance, le prix part de l'an passé ou du moins cher, même si le reste du marché a déjà monté ;
   - une règle comme `50` s'ajoute alors à un prix de départ trop bas.
 
   D'ici là, garder une échelle ou un prix fixe pour ces nuits.
 - Le concurrent le moins cher sert de plancher : un seul concurrent qui brade tire le prix vers le bas.
-- Les annulations d'avant le PMS viennent d'un import unique depuis WuBook. Sans cet import, l'an passé est sous-compté et la V2 est un peu trop optimiste.
+- Les annulations d'avant le PMS viennent d'un import unique depuis WuBook. Sans cet import, l'an passé est sous-compté et B est un peu trop optimiste.

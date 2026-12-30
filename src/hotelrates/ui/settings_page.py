@@ -4,7 +4,8 @@ from datetime import datetime
 from nicegui import run, ui
 
 from ..database import followed, my_hotel, read_hotels, read_rooms, read_settings
-from ..models import ADULTS, Hotel
+from ..models import ADULTS, STRATEGIES, Hotel
+from ..strategies import DETAILS
 from . import data, settings, theme
 from .formats import MISSING, number, plural
 
@@ -339,6 +340,26 @@ class OtherSettingsView:
                 }
             self.rereading = ui.label().classes("muted").mark("rereading")
             self.rereading_adults = ui.label().classes("muted").mark("rereading-adults")
+        with ui.column().classes("card gap-3"):
+            ui.label("Stratégies de prix").classes("font-semibold")
+            with ui.element("div").classes(GRID):
+                self.fields |= {
+                    "strategie": _styled(
+                        ui.select(STRATEGIES, label="Stratégie appliquée", value=current.strategie),
+                        "Ses prix partent vers WuBook au prochain calcul",
+                    ).mark("strategie"),
+                    "strategies_affichees": _styled(
+                        ui.select(
+                            STRATEGIES, multiple=True, label="Stratégies affichées", value=current.shown_strategies,
+                        ).props("use-chips"),
+                        "Comparées sur la page Stratégies, sans rien envoyer",
+                    ).mark("strategies-affichees"),
+                }
+            with ui.column().classes("w-full gap-1"):
+                for key, label in STRATEGIES.items():
+                    with ui.column().classes("gap-0"):
+                        ui.label(label).classes("font-semibold text-sm")
+                        ui.label(DETAILS[key]).classes("muted text-xs")
         with ui.column().classes("card gap-3"):
             ui.label("Calcul de mes prix").classes("font-semibold")
             with ui.element("div").classes(GRID.replace("sm:grid-cols-2", "sm:grid-cols-3")):

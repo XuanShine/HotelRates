@@ -8,7 +8,7 @@ from pathlib import Path
 
 import pandas as pd
 
-from . import dispo, history, nights, price
+from . import dispo, history, nights, strategies
 from .database import fill_database
 from .paths import db_path
 from .wubook_api import SOLD_ROOM, fetch_prices
@@ -51,7 +51,7 @@ def compute():
             fill_database()
             loaded = nights.load_nights(dispo.free_rooms(), nights.read_closed_rooms())
             releves = history.public_prices(loaded.index[0], loaded.index[-1], adults=2)
-            computed = price.calcul_prix(loaded, price.prix_concurrents(releves, loaded.index))
+            computed, _ = strategies.compute(loaded, releves)
             current = _current_prices(computed.index)
         finally:
             # Avant la suppression du dossier temporaire.

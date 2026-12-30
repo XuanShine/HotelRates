@@ -539,7 +539,7 @@ class SettingsTests(unittest.TestCase):
 
     def test_impossible_settings_are_refused(self):
         for wrong in ({"prix_min": 700}, {"prix_min": 0}, {"minutes_calcul": 0}, {"minutes_adultes": 0}, {"jours_suivis": 0}, {"jours_vente": 0}, {"id": 2},
-                      {"heure_ce_soir": "25:00"}, {"heure_ce_soir": "1:10"}):
+                      {"heure_ce_soir": "25:00"}, {"heure_ce_soir": "1:10"}, {"strategie": "inconnue"}):
             with self.assertRaises(IntegrityError, msg=wrong):
                 change_settings(**wrong)
         self.assertEqual(database.read_settings(), Settings())
@@ -549,9 +549,11 @@ class SettingsTests(unittest.TestCase):
         first = {
             "watch_requests": 10, "watch_settings": 1, "yield_revenue": 10, "read_my_prices": 10,
             "update_oldest_price": 10, "fill_missing_price": (7, 13), "update_prices_by_adults": 30,
-            "find_price_today": "01:10", "try_price_v2": 60,
+            "find_price_today": "01:10", "read_stays": 60,
         }
         self.assertEqual((self.jobs(), len(schedule.get_jobs())), (first, len(first)))
+        stays_job, = [job for job in schedule.get_jobs() if scheduler._job_name(job.job_func) == "read_stays"]
+        self.assertTrue(stays_job.should_run)
         adults_job, = [job for job in schedule.get_jobs() if scheduler._job_name(job.job_func) == "update_prices_by_adults"]
         self.assertEqual(adults_job.job_func.args, (90,))
         planned = schedule.get_jobs(scheduler.ADJUSTABLE)
@@ -824,6 +826,22 @@ class ChoiceMigrationTests(unittest.TestCase):
             database.fill_database()
         self.assertEqual(logs, [])
         self.assertIsNone(database.my_hotel().url_booking)
+
+    def test_old_database_without_strategy_columns_upgrades_to_v1(self):
+        database.fill_database()
+        with closing(sqlite3.connect(history.db_path())) as db:
+            db.execute(
+                "CREATE TABLE reglages_old AS SELECT id, jours_suivis, jours_vente, minutes_releve, "
+                "minutes_prix_manquant, minutes_adultes, heure_ce_soir, minutes_calcul, prix_min, prix_max FROM reglages"
+            )
+            db.execute("DROP TABLE reglages")
+            db.execute("ALTER TABLE reglages_old RENAME TO reglages")
+            db.commit()
+        database.fill_database()
+        saved = database.read_settings()
+        self.assertEqual(saved.strategie, "v1")
+        self.assertEqual(saved.strategies_affichees, "v1,prevision")
+        self.assertEqual(saved.shown_strategies, ["v1", "prevision"])
 
 
 if __name__ == "__main__":

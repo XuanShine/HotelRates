@@ -258,12 +258,12 @@ class PmsTests(unittest.TestCase):
             contextlib.redirect_stdout(io.StringIO()) as output,
         ):
             scheduler.setup_logging()
-            scheduler.try_price_v2()
+            scheduler.read_stays()
             logger.remove()
         logger.add(sys.stderr)
         journal_text = Path(self.folder, "automate.log").read_text(encoding="utf-8")
         for text in (output.getvalue(), journal_text):
-            self.assertIn("try_price_v2... FAILED", text)
+            self.assertIn("read_stays... FAILED", text)
             self.assertIn("401", text)
             self.assertNotIn("cle-secrete-pms", text)
 

@@ -3,12 +3,13 @@ import re
 import unicodedata
 from datetime import datetime
 
+import pandas as pd
 from sqlalchemy.exc import DBAPIError
 from sqlmodel import select
 
-from .. import wubook_api
-from ..database import open_session
-from ..models import ADULTS, Hotel, Settings, TypeChambre
+from .. import history, wubook_api
+from ..database import open_session, read_settings
+from ..models import ADULTS, STRATEGIES, Hotel, Settings, TypeChambre
 from . import data
 from .formats import number, plural
 
@@ -96,6 +97,25 @@ def _time(value):
     return value
 
 
+def _strategy(value):
+    if value not in STRATEGIES:
+        raise ValueError("À remplir")
+    return value
+
+
+def _shown_strategies(value):
+    if isinstance(value, str):
+        chosen = {key.strip() for key in value.split(",")}
+    elif isinstance(value, (list, tuple, set)):
+        chosen = set(value)
+    else:
+        chosen = set()
+    keys = [key for key in STRATEGIES if key in chosen]
+    if not keys:
+        raise ValueError("En choisir au moins une")
+    return ",".join(keys)
+
+
 _minutes = _number(5, 1440, required=True)  # moins de 5 minutes approcherait des quotas de WuBook et de Google
 _price = _number(10, 2000, decimals=2, required=True)
 
@@ -109,6 +129,7 @@ SETTINGS = {
     "jours_suivis": _number(1, 700, required=True), "jours_vente": _number(30, 700, required=True),
     "minutes_releve": _minutes, "minutes_prix_manquant": _minutes,
     "minutes_adultes": _minutes, "heure_ce_soir": _time, "minutes_calcul": _minutes, "prix_min": _price, "prix_max": _price,
+    "strategie": _strategy, "strategies_affichees": _shown_strategies,
 }
 
 
@@ -187,6 +208,20 @@ def save_settings(form):
         raise Refused(prix_max="Doit dépasser le prix minimum")
     if values["jours_suivis"] > values["jours_vente"]:
         raise Refused(jours_suivis="Ne peut pas dépasser les nuits à vendre")
+    if values.get("strategie") == "prevision" and read_settings().strategie == "v1":
+        table = history.last_strategies()
+        horizon = pd.Timestamp.now().normalize() + pd.Timedelta(days=30)
+        ready = (
+            not table.empty
+            and table[(table["strategie"] == "prevision") & (table["nuit"] < horizon)]["prix"].notna().any()
+        )
+        if not ready:
+            raise Refused(
+                strategie=(
+                    "Aucun prix « Prévision » calculé pour l'instant : "
+                    "vérifier PMS_URL et PMS_API_KEY dans le fichier .env, puis attendre le prochain calcul"
+                )
+            )
     with open_session() as session:
         session.get(Settings, 1).sqlmodel_update(values)
 

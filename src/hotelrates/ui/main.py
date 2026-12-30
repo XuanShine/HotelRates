@@ -16,7 +16,7 @@ from .. import api
 from ..database import fill_database
 from . import (
     analysis_page, auth, automation_page, dashboard_page, events_page, fetch_page, history_page, prices_page,
-    settings_page, strips_page, theme, trial_page,
+    settings_page, strategies_page, strips_page, theme,
 )
 
 
@@ -33,7 +33,7 @@ def main():
     ui.page("/analyse")(analysis_page.page)
     ui.page("/dashboard-3")(strips_page.page)
     ui.page("/prix")(prices_page.page)
-    ui.page("/essai-v2")(trial_page.page)
+    ui.page("/strategies")(strategies_page.page)
     ui.page("/historique")(history_page.page)
     ui.page("/recuperer")(fetch_page.page)
     ui.page("/evenements")(events_page.page)
