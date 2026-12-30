@@ -41,6 +41,7 @@ def first_hotels():
     return [
         # Panorama est lu dans WuBook.
         Hotel(id="panorama", name="Hotel Panorama", ville="Grasse", short="Aroma", id_tripadvisor="g187224-d219923",
+              url_booking="https://www.booking.com/hotel/fr/inter-panorama.fr.html",
               mon_hotel=True, chambres=32, note_booking=7.2, note_google=3.2),
         # La Poste (Cloudflare), B&B et Best Western refusent les programmes, on ne contourne pas.
         Hotel(id="laposte", name="Hotel de la Poste", ville="Peymeinade", short="LaPoste", id_tripadvisor="g1380878-d2184159",
@@ -108,6 +109,14 @@ def _upgrade(connection):
             text("UPDATE hotel SET ville = :ville WHERE id_tripadvisor = :id_tripadvisor"),
             [{"ville": hotel.ville, "id_tripadvisor": hotel.id_tripadvisor} for hotel in first_hotels()],
         )
+    if lacks("hotel", "url_booking"):
+        connection.execute(text("ALTER TABLE hotel ADD COLUMN url_booking VARCHAR"))
+        for hotel in first_hotels():
+            if hotel.url_booking:
+                connection.execute(
+                    text("UPDATE hotel SET url_booking = :url_booking WHERE id_tripadvisor = :id_tripadvisor"),
+                    {"url_booking": hotel.url_booking, "id_tripadvisor": hotel.id_tripadvisor},
+                )
     if lacks("reglages", "minutes_adultes"):
         connection.execute(text("ALTER TABLE reglages ADD COLUMN minutes_adultes INTEGER NOT NULL DEFAULT 30"))
     if lacks("reglages", "jours_vente"):

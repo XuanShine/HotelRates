@@ -179,6 +179,68 @@ class FetchFormTests(unittest.TestCase):
         Done.results[bulk_fetch.Target(date.today(), "LaPoste", 2)] = bulk_fetch.Result(90, "xotelo", None)
         self.assertEqual(fetch.grid_rows(Done(), 2)[0]["hotel-LaPoste"]["note"], "Xotelo")
 
+    def test_booking_form_order_describe_refusal_columns_and_cents(self):
+        # Booking seul : hôtels et méthodes peuvent être vides.
+        targets, scripts, delay, methods = fetch.checked(form(
+            premiere_nuit=iso(0), derniere_nuit=iso(1), hotels=[], methodes=[], adultes=[3, 1], booking=True,
+        ))
+        self.assertEqual((scripts, delay, methods), (3, 2, []))
+        self.assertEqual(
+            [(t.night, t.hotel, t.adults, t.booking) for t in targets],
+            [
+                (date.today(), "Aroma", 1, True),
+                (date.today(), "Aroma", 3, True),
+                (date.today() + timedelta(days=1), "Aroma", 1, True),
+                (date.today() + timedelta(days=1), "Aroma", 3, True),
+            ],
+        )
+        # Booking seul avec méthode = ["direct"] : sans effet car aucun hôtel tiré au sort.
+        targets_direct, *_ = fetch.checked(form(
+            premiere_nuit=iso(0), derniere_nuit=iso(0), hotels=[], methodes=["direct"], booking=True,
+        ))
+        self.assertEqual(len(targets_direct), 1)
+        # Booking avec hôtels : par nuit, les hôtels puis Booking, adultes croissants à l'intérieur.
+        mixed, *_ = fetch.checked(form(
+            premiere_nuit=iso(0), derniere_nuit=iso(0), hotels=["LaPoste"], adultes=[2, 1], booking=True,
+        ))
+        self.assertEqual(
+            [(t.hotel, t.adults, t.booking) for t in mixed],
+            [("LaPoste", 1, False), ("LaPoste", 2, False), ("Aroma", 1, True), ("Aroma", 2, True)],
+        )
+        # Textes de describe.
+        with_hotels = fetch.describe(form(booking=True))
+        self.assertTrue(with_hotels.startswith(f"{plural(63, 'relevé')} ({plural(7, 'nuit')} × {plural(8, 'hôtel')}, et mes prix Booking), "), with_hotels)
+        only_booking = fetch.describe(form(hotels=[], methodes=[], booking=True))
+        self.assertTrue(only_booking.startswith(f"{plural(7, 'relevé')} ({plural(7, 'nuit')}, mes prix Booking), "), only_booking)
+        multi_adults = fetch.describe(form(adultes=[1, 2], booking=True))
+        self.assertIn(f"{plural(8, 'hôtel')} × {plural(2, 'nombre')} d'adultes, et mes prix Booking", multi_adults)
+        only_multi = fetch.describe(form(hotels=[], methodes=[], adultes=[1, 2], booking=True))
+        self.assertIn(f"{plural(7, 'nuit')} × {plural(2, 'nombre')} d'adultes, mes prix Booking", only_multi)
+        # columns, grid_rows et prix à 2 décimales (rond sans décimale).
+        day = date.today()
+        class Mixed:
+            running = False
+            stopped = None
+            targets = [
+                bulk_fetch.Target(day, "LaPoste", 2),
+                bulk_fetch.Target(day, "Aroma", 2, booking=True),
+            ]
+            results = {
+                bulk_fetch.Target(day, "LaPoste", 2): bulk_fetch.Result(88.0, "xotelo", None),
+                bulk_fetch.Target(day, "Aroma", 2, booking=True): bulk_fetch.Result(73.4, "booking", None),
+            }
+        self.assertEqual(fetch.columns(Mixed()), {"hotel-LaPoste": "LaPoste", "booking": "Mon prix Booking"})
+        rows = fetch.grid_rows(Mixed(), 2)
+        self.assertEqual(rows[0]["hotel-LaPoste"], {"text": euros(88), "note": "Xotelo", "kind": "price"})
+        self.assertEqual(rows[0]["booking"], {"text": euros(73.4, 2), "note": "Booking", "kind": "price"})
+        # Refus si mon hôtel n'a pas de page Booking.
+        with database.open_session() as session:
+            session.get(database.Hotel, "panorama").url_booking = None
+        self.assertEqual(
+            self.refused(hotels=[], methodes=[], booking=True),
+            {"hotels": "Pas de page Booking pour mon hôtel : la remplir dans Paramètres, Mon hôtel"},
+        )
+
 
 class PageTests(unittest.IsolatedAsyncioTestCase):
     def setUp(self):
@@ -213,6 +275,11 @@ class PageTests(unittest.IsolatedAsyncioTestCase):
                         element, = box.elements
                         if element.value:
                             box.click()
+                    if hotel.mon_hotel:
+                        booking_box = user.find(f"{hotel.name} (mes prix sur Booking)")
+                        booking_el, = booking_box.elements
+                        if booking_el.value:
+                            booking_box.click()
                 delay, = user.find("Délai entre chaque relevé d'un script").elements
                 delay.value = 1
                 user.find(marker="fetch").click()
@@ -248,6 +315,11 @@ class PageTests(unittest.IsolatedAsyncioTestCase):
                         element, = box.elements
                         if element.value:
                             box.click()
+                    if hotel.mon_hotel:
+                        booking_box = user.find(f"{hotel.name} (mes prix sur Booking)")
+                        booking_el, = booking_box.elements
+                        if booking_el.value:
+                            booking_box.click()
                 delay, = user.find("Délai entre chaque relevé d'un script").elements
                 delay.value = 1
                 user.find(marker="fetch").click()
@@ -279,6 +351,11 @@ class PageTests(unittest.IsolatedAsyncioTestCase):
                         element, = box.elements
                         if element.value:
                             box.click()
+                    if hotel.mon_hotel:
+                        booking_box = user.find(f"{hotel.name} (mes prix sur Booking)")
+                        booking_el, = booking_box.elements
+                        if booking_el.value:
+                            booking_box.click()
                 user.find("Site de l'hôtel").click()
                 user.find("Agoda").click()
                 user.find("Trip.com").click()
@@ -287,6 +364,26 @@ class PageTests(unittest.IsolatedAsyncioTestCase):
                 user.find(marker="fetch").click()
                 await user.should_see("Relevé terminé", retries=40)
         self.assertEqual(seen, [("xotelo",)])
+
+    async def test_booking_only_after_unchecking_all(self):
+        mine = database.my_hotel()
+        with (
+            patch.object(veille_competitive, "fetch_reading", side_effect=AssertionError("must not call fetch_reading")),
+            patch.object(veille_competitive, "fetch_booking", return_value=(73.4, "booking")),
+        ):
+            async with self.user() as user:
+                user.find("Dernière nuit").clear().type(iso(0))
+                user.find("Tout cocher").click()
+                user.find("Tout décocher").click()
+                user.find(f"{mine.name} (mes prix sur Booking)").click()
+                delay, = user.find("Délai entre chaque relevé d'un script").elements
+                delay.value = 1
+                user.find(marker="fetch").click()
+                await user.should_see("Relevé terminé", retries=40)
+                table, = user.find(ui.table).elements
+                self.assertEqual([col["label"] for col in table.columns], ["Nuit", "Mon prix Booking"])
+                self.assertEqual(table.rows[0]["booking"]["text"], euros(73.4, 2))
+        self.assertEqual(history.my_booking_prices(iso(0), iso(0), adults=2)["prix"].tolist(), [73.4])
 
 
 if __name__ == "__main__":

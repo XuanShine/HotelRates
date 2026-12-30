@@ -5,7 +5,7 @@ pour suivre les prix d'une année sur l'autre.
 
 L'automate, le relevé groupé de l'interface et l'API écrivent, l'interface et l'API lisent. Les heures sont celles de Paris.
 """
-from datetime import datetime
+from datetime import datetime, timedelta
 
 import pandas as pd
 from loguru import logger
@@ -13,7 +13,7 @@ from sqlalchemy import func, insert, inspect
 from sqlmodel import select
 
 from .database import my_hotel, open_session, open_to_read
-from .models import EssaiV2, EtatNuit, MY_SOURCES, PrixHotel, WUBOOK, WUBOOK_READ
+from .models import BOOKING, EssaiV2, EtatNuit, MY_SOURCES, PrixHotel, WUBOOK, WUBOOK_READ
 from .paths import db_path
 
 CHEAPEST_WITHIN = pd.Timedelta(hours=24)
@@ -65,7 +65,26 @@ def _price_row(read_at, night, hotel, price, source, adults=2):
 
 def save_competitor_price(night, hotel, price, source, adults=2):
     """Enregistre un prix public (ou None si aucune offre) pour le nombre d'adultes donné."""
-    return _save(prices=[_price_row(_now(), night, hotel, price, source, adults)])
+    day = _day(night)
+    adults = int(adults)
+    moment = datetime.strptime(_now(), "%Y-%m-%d %H:%M:%S")
+    with open_session() as session:
+        connection = session.connection()
+        while True:
+            read_at = moment.strftime("%Y-%m-%d %H:%M:%S")
+            existing = connection.execute(
+                select(PrixHotel.source).where(
+                    PrixHotel.nuit == day,
+                    PrixHotel.hotel == hotel,
+                    PrixHotel.adulte == adults,
+                    PrixHotel.releve_le == read_at,
+                )
+            ).scalar_one_or_none()
+            if existing is None or existing == source:
+                break
+            moment += timedelta(seconds=1)
+        row = _price_row(read_at, day, hotel, price, source, adults)
+        return connection.execute(insert(PrixHotel).prefix_with("OR REPLACE"), [row]).rowcount
 
 
 def save_prices_by_adults(night, readings):
@@ -330,6 +349,11 @@ def my_current_prices(first=None, last=None, adults=2):
     return _frame(price_query(first=first, last=last, hotel=my_hotel().short, adults=adults, source=WUBOOK_READ))
 
 
+def my_booking_prices(first=None, last=None, adults=2):
+    """Mes prix lus sur Booking, du plus ancien au plus récent."""
+    return _frame(price_query(first=first, last=last, hotel=my_hotel().short, adults=adults, source=BOOKING))
+
+
 def latest_prices(first, last=None, adults=2, sent=None, offer=None):
     """Dernier relevé de chaque nuit et chaque hôtel."""
     return _frame(price_query(first=first, last=last, adults=adults, sent=sent, offer=offer, latest=True))
@@ -354,7 +378,8 @@ def next_night_by_adults(days):
             select(PrixHotel.nuit, func.max(PrixHotel.releve_le))
             .where(
                 PrixHotel.adulte != 2,
-                PrixHotel.source.not_in(MY_SOURCES),
+                # Booking ne couvre que mon hôtel, pas les concurrents de cette nuit.
+                PrixHotel.source.not_in((*MY_SOURCES, BOOKING)),
                 PrixHotel.nuit.between(_day(nights[0]), _day(nights[-1])),
             )
             .group_by(PrixHotel.nuit)

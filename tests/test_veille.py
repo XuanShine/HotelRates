@@ -544,6 +544,18 @@ class SourceTests(unittest.TestCase):
         amounts = {"177 €": 177, "1\u202f234 €": 1234, "89,50\xa0€": 89.5, "1.234 €": None, "Complet": None, "": None}
         self.assertEqual({text: parse_euros(text) for text in amounts}, amounts)
 
+    def test_fetch_booking_keeps_cents_none_and_refuses_missing_url(self):
+        mine = self.hotel("Aroma")
+        day = pd.Timestamp("2027-02-12")
+        with patch("hotelrates.scraper.scrape_booking.lowest_price", return_value=73.4) as lowest:
+            self.assertEqual(veille_competitive.fetch_booking(mine, day, adults=3), (73.4, "booking"))
+        lowest.assert_called_once_with(mine.url_booking, day.date(), 3)
+        with patch("hotelrates.scraper.scrape_booking.lowest_price", return_value=None):
+            self.assertEqual(veille_competitive.fetch_booking(mine, day), (None, "booking"))
+        other = self.hotel("LaPoste")
+        with self.assertRaises(veille_competitive.NoAnswer):
+            veille_competitive.fetch_booking(other, day)
+
 
 if __name__ == "__main__":
     unittest.main()

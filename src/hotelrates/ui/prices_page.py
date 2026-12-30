@@ -10,7 +10,7 @@ from .history_page import evolution_chart
 
 SOURCES = {
     "direct": "site de l'hôtel", "xotelo": "Xotelo", "agoda": "Agoda", "trip": "Trip.com",
-    "sheet": "repris de l'ancien Google Sheet",
+    "booking": "Booking", "sheet": "repris de l'ancien Google Sheet",
 }
 # Remplissage par rapport à l'objectif, selon price.evaluer_performance_booking : texte, icône, couleur.
 PACES = {

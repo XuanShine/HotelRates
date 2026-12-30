@@ -69,6 +69,7 @@ class DashboardView:
         self.history_error = None
         self.public_readings = pd.DataFrame()
         self.my_readings = pd.DataFrame()
+        self.booking_readings = pd.DataFrame()
         self.hotels = []
         self.rooms = []
         current = read_settings()
@@ -117,7 +118,7 @@ class DashboardView:
                     self.hints = ui.column().classes("w-full gap-1")
                     self.table = ui.table(columns=[], rows=[], row_key="night", pagination=31)
                     self.table.props("dense flat rows-per-page-options=[31,62,0]").classes("w-full first-column-fixed")
-                    for column in ("occupancy", "current", "calculated", "maj"):
+                    for column in ("occupancy", "current", "booking", "calculated", "maj"):
                         self.table.add_slot(f"header-cell-{column}", MINE_HEADER)
                     self.table.add_slot("body-cell", PRICE_CELL)
                     self.table.add_slot("body-cell-night", NIGHT_CELL)
@@ -173,13 +174,15 @@ class DashboardView:
         try:
             public = await run.io_bound(history.public_prices, self.today, last, adults=adults)
             mine = await run.io_bound(history.my_current_prices, self.today, last, adults=adults)
+            booking = await run.io_bound(history.my_booking_prices, self.today, last, adults=adults)
         except Exception as error:
             history_error = error
-            public, mine = pd.DataFrame(), pd.DataFrame()
+            public, mine, booking = pd.DataFrame(), pd.DataFrame(), pd.DataFrame()
         if seq != self._history_seq or adults != self.adults.value:
             return
         self.public_readings = public
         self.my_readings = mine
+        self.booking_readings = booking
         self.history_error = history_error
         self.spinner.visible = False
         self.content.visible = True
@@ -197,8 +200,12 @@ class DashboardView:
         with self.hints:
             if not has_room:
                 with ui.row().classes("items-center gap-1 muted text-xs"):
-                    ui.label(f"Prix actuel : aucun type de chambre n'est choisi pour {people}.")
+                    ui.label(f"Prix actuel WuBook : aucun type de chambre n'est choisi pour {people}.")
                     ui.link("Choisir dans Synchro WuBook", "/parametres/wubook").classes("text-primary")
+            if self.history_error is None and self.booking_readings.empty:
+                with ui.row().classes("items-center gap-1 muted text-xs"):
+                    ui.label(f"Prix Booking : pas encore relevé pour {people}.")
+                    ui.link("Récupérer les prix", "/recuperer").classes("text-primary")
             if self.history_error is None and self.public_readings.empty:
                 message = f"Aucun prix relevé pour {people} pour l'instant."
                 if adults != 2:
@@ -210,9 +217,11 @@ class DashboardView:
         cutoff = None if delta is None else now - delta
         public_cmp = data.compare(self.public_readings, since=cutoff)
         my_cmp = data.compare(self.my_readings, since=cutoff) if has_room else pd.DataFrame(columns=data.COMPARE_COLUMNS)
+        booking_cmp = data.compare(self.booking_readings, since=cutoff)
         public_by_key = {(row["nuit"], row["hotel"]): row for row in public_cmp.to_dict("records")}
         mine_short = my_hotel().short
         my_by_night = {row["nuit"]: row for row in my_cmp.to_dict("records") if row["hotel"] == mine_short}
+        booking_by_night = {row["nuit"]: row for row in booking_cmp.to_dict("records") if row["hotel"] == mine_short}
         calculated = data.calculated_prices(self.snapshot, adults, self.public_readings) if self.snapshot is not None else {}
 
         shown_hotels = [hotel for hotel in self.hotels if hotel.concurrent]
@@ -223,8 +232,10 @@ class DashboardView:
             {"name": "night", "label": "Date", "field": "night", "align": "left"},
             {"name": "occupancy", "label": "Mon hôtel / Occupation", "short_label": "Occupation",
              "field": "occupancy", "align": "right"} | MINE_STYLE,
-            {"name": "current", "label": "Mon hôtel / Prix actuel", "short_label": "Prix actuel",
+            {"name": "current", "label": "Mon hôtel / Prix actuel WuBook", "short_label": "Prix actuel WuBook",
              "field": "current", "align": "right"} | MINE_STYLE,
+            {"name": "booking", "label": "Mon hôtel / Prix Booking", "short_label": "Prix Booking",
+             "field": "booking", "align": "right"} | MINE_STYLE,
             {"name": "calculated", "label": "Mon hôtel / Prix calculé", "short_label": "Prix calculé",
              "field": "calculated", "align": "right"} | MINE_STYLE,
             {"name": "maj", "label": "Mon hôtel / MAJ", "short_label": "MAJ",
@@ -239,6 +250,7 @@ class DashboardView:
         snapshot_nights = self.snapshot.nights if self.snapshot is not None else None
         for night in pd.date_range(self.today, periods=self.days):
             snapshot_row = snapshot_nights.loc[night] if snapshot_nights is not None and night in snapshot_nights.index else None
+            booking_reading = booking_by_night.get(night)
             row = {
                 "night": f"{night:%Y-%m-%d}",
                 "night_text": short_day(night, year=False),
@@ -246,6 +258,7 @@ class DashboardView:
                 "event": "" if snapshot_row is None else snapshot_row["event"],
                 "occupancy": _occupancy_cell(snapshot_row),
                 "current": _my_price_cell(my_by_night.get(night)),
+                "booking": _competitor_cell(booking_reading, now, decimals=2) if booking_reading is not None else None,
                 "calculated": _calculated_cell(calculated, night),
                 "maj": _maj_cell(snapshot_row),
             }
@@ -329,18 +342,18 @@ def _maj_cell(snapshot_row):
     return {"text": data.rule_label(rule), "set": bool(rule), "editable": True}
 
 
-def _competitor_cell(reading, now):
+def _competitor_cell(reading, now, decimals=0):
     read_at = reading["releve_le"]
     old = bool(now - read_at > OLD)
     if pd.isna(reading["prix"]):
         return {"text": MISSING, "tip": f"Aucune offre le {read_at:%d/%m à %H:%M}", "old": old, "bold": False, "delta": None}
     source = SOURCES.get(reading["source"], reading["source"])
-    tip = f"{euros(reading['prix'])} le {read_at:%d/%m à %H:%M}, {source}"
+    tip = f"{euros(reading['prix'], decimals)} le {read_at:%d/%m à %H:%M}, {source}"
     if pd.notna(reading["before"]) and reading["before_at"] != read_at:
         before_source = SOURCES.get(reading["before_source"], reading["before_source"])
-        tip += f". Avant : {euros(reading['before'])} le {reading['before_at']:%d/%m à %H:%M}, {before_source}"
+        tip += f". Avant : {euros(reading['before'], decimals)} le {reading['before_at']:%d/%m à %H:%M}, {before_source}"
     return {
-        "text": euros(reading["prix"]),
+        "text": euros(reading["prix"], decimals),
         "tip": tip,
         "old": old,
         "bold": False,

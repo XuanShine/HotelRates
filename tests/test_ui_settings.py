@@ -63,6 +63,32 @@ class SettingsPagesTests(unittest.TestCase):
         hotel = self.hotels()["panorama"]
         self.assertEqual((hotel.name, hotel.etoiles, hotel.short, hotel.mon_hotel, hotel.concurrent), ("Hôtel Panorama", 3, "Aroma", True, False))
 
+    def test_booking_page_is_normalized_or_refused(self):
+        mine = {name: value for name, value in BELLAUDIERE.items() if name != "concurrent"} | {"id_tripadvisor": "g187224-d219923"}
+        expected = "https://www.booking.com/hotel/fr/inter-panorama.fr.html"
+        for accepted in (
+            expected,
+            "https://www.booking.com/hotel/fr/inter-panorama.html",
+            "https://www.booking.com/hotel/fr/inter-panorama.en-gb.html?checkin=2027-02-12&aid=1#tab",
+            " https://www.booking.com/hotel/FR/Inter-Panorama.de.html#top ",
+        ):
+            settings.save_hotel("panorama", mine | {"url_booking": accepted})
+            self.assertEqual(self.hotels()["panorama"].url_booking, expected, accepted)
+        settings.save_hotel("panorama", mine | {"url_booking": "  "})
+        self.assertIsNone(self.hotels()["panorama"].url_booking)
+        for bad in (
+            "http://www.booking.com/hotel/fr/inter-panorama.fr.html",
+            "https://booking.com/hotel/fr/inter-panorama.fr.html",
+            "https://exemple.fr/hotel/fr/inter-panorama.fr.html",
+            "https://www.booking.com.exemple.fr/hotel/fr/inter-panorama.fr.html",
+            "https://www.booking.com/searchresults.fr.html?ss=Grasse",
+        ):
+            self.assertEqual(
+                self.refused(settings.save_hotel, "panorama", mine | {"url_booking": bad}),
+                {"url_booking": "Adresse de la page de l'hôtel sur Booking attendue"},
+                bad,
+            )
+
     def test_wrong_values_are_told_field_by_field(self):
         wrong = self.refused(settings.save_hotel, "bellaudiere", BELLAUDIERE | {
             "name": " ", "ville": " ", "etoiles": 6, "chambres": 12.5, "note_booking": 8.35, "note_google": 8.4,

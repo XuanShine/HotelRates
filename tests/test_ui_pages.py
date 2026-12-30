@@ -397,54 +397,68 @@ class PagesTests(unittest.IsolatedAsyncioTestCase):
             history.save_competitor_price(iso(0), "LaPoste", 70, "xotelo")
             history.save_competitor_price(iso(0), "EspritDAzur", 61, "xotelo")
             history.save_read_prices({2: {iso(0): 75.0}})
+            history.save_competitor_price(iso(0), "Aroma", 68.4, "booking", adults=2)
         with patch.object(history, "_now", return_value=ten_days_ago):
             history.save_competitor_price(iso(0), "LaPoste", 76, "xotelo")
             history.save_read_prices({2: {iso(0): 80.0}})
+            history.save_competitor_price(iso(0), "Aroma", 70.0, "booking", adults=2)
         with patch.object(history, "_now", return_value=recent):
             history.save_competitor_price(iso(0), "LaPoste", 82, "xotelo")
             history.save_competitor_price(iso(0), "Casabella", None, "xotelo")
             history.save_read_prices({2: {iso(0): 78.0}})
+            history.save_competitor_price(iso(0), "Aroma", 73.4, "booking", adults=2)
+            history.save_competitor_price(iso(1), "Aroma", None, "booking", adults=2)
 
         async with self.user() as user:
             with (
                 patch.object(history, "public_prices", wraps=history.public_prices) as read_public,
                 patch.object(history, "my_current_prices", wraps=history.my_current_prices) as read_mine,
+                patch.object(history, "my_booking_prices", wraps=history.my_booking_prices) as read_booking,
             ):
                 await user.open("/")
                 await user.should_see(ui.table, retries=20)
                 await until(lambda: bool(self.table(user).rows))
 
-                # 4 tabs present; default is 1 personne (no room selected -> "–" and link to /parametres/wubook).
+                # 4 tabs present; default is 1 personne (no room selected -> "–" and link to /parametres/wubook, no Booking -> link to /recuperer).
                 tabs_el, = user.find(marker="adults").elements
                 tab_labels = [tab.props["label"] for tab in tabs_el.descendants() if isinstance(tab, ui.tab)]
                 self.assertEqual(tab_labels, ["1 personne", "2 personnes", "3 personnes", "4 personnes"])
                 await user.should_see("aucun type de chambre n'est choisi pour 1 personne")
                 wubook_links = [el.props["href"] for el in user.find(ui.link).elements if el.props.get("href") == "/parametres/wubook"]
                 self.assertTrue(wubook_links)
+                await user.should_see("Prix Booking : pas encore relevé pour 1 personne.")
+                fetch_links = [el.props["href"] for el in user.find(ui.link).elements if el.props.get("href") == "/recuperer"]
+                self.assertTrue(fetch_links)
                 self.assertEqual(self.table(user).rows[0]["current"]["text"], "–")
+                self.assertIsNone(self.table(user).rows[0]["booking"])
 
-                # Column order matches mockup: Date, Occupation, Prix actuel, Prix calculé, MAJ, then competitors.
+                # Column order matches mockup: Date, Occupation, Prix actuel WuBook, Prix Booking, Prix calculé, MAJ, then competitors.
                 self.assertEqual(
                     [col.get("short_label", col["label"]) for col in self.table(user).columns],
-                    ["Date", "Occupation", "Prix actuel", "Prix calculé", "MAJ", *COMPETITORS],
+                    ["Date", "Occupation", "Prix actuel WuBook", "Prix Booking", "Prix calculé", "MAJ", *COMPETITORS],
                 )
 
-                # Switch to 2 personnes: room is selected, shows current price, arrow and delta.
+                # Switch to 2 personnes: room is selected, shows current price, Booking price, arrows and deltas.
                 tabs_el.set_value(2)
                 await until(lambda: self.table(user).rows[0]["current"]["text"] == f"78,00{NBSP}€")
                 tonight = self.table(user).rows[0]
                 self.assertEqual(tonight["current"]["delta"], {"way": "down", "icon": "keyboard_arrow_down", "text": "−2"})
+                self.assertEqual(tonight["booking"]["text"], f"73,40{NBSP}€")
+                self.assertEqual(tonight["booking"]["delta"], {"way": "up", "icon": "keyboard_arrow_up", "text": "+3"})
+                self.assertEqual(self.table(user).rows[1]["booking"]["text"], "–")
+                self.assertIsNone(self.table(user).rows[2]["booking"])
                 self.assertEqual(tonight["hotel_laposte"]["text"], f"82{NBSP}€")
                 self.assertEqual(tonight["hotel_laposte"]["delta"], {"way": "up", "icon": "keyboard_arrow_up", "text": "+6"})
                 self.assertEqual(tonight["hotel_casabella"]["text"], "–")
 
                 # Changing period updates deltas without re-reading history.
-                pub_calls, mine_calls = read_public.call_count, read_mine.call_count
+                pub_calls, mine_calls, booking_calls = read_public.call_count, read_mine.call_count, read_booking.call_count
                 since_toggle, = user.find(marker="since").elements
                 since_toggle.set_value("Tous")
                 await until(lambda: self.table(user).rows[0]["hotel_laposte"]["delta"]["text"] == "+12")
                 self.assertEqual(self.table(user).rows[0]["current"]["delta"], {"way": "up", "icon": "keyboard_arrow_up", "text": "+3"})
-                self.assertEqual((read_public.call_count, read_mine.call_count), (pub_calls, mine_calls))
+                self.assertEqual(self.table(user).rows[0]["booking"]["delta"], {"way": "up", "icon": "keyboard_arrow_up", "text": "+5"})
+                self.assertEqual((read_public.call_count, read_mine.call_count, read_booking.call_count), (pub_calls, mine_calls, booking_calls))
 
                 # Toggle "Tous les hôtels suivis" adds EspritDAzur.
                 hotels_toggle, = user.find(marker="hotels").elements

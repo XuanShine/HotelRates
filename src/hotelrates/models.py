@@ -8,6 +8,7 @@ from sqlmodel import CheckConstraint, Field, PrimaryKeyConstraint, SQLModel, Uni
 ADULTS = (1, 2, 3, 4)  # nombres d'adultes relevés, un onglet du Dashboard chacun
 WUBOOK = "wubook"  # source de mon prix envoyé à WuBook, pour 2 adultes
 WUBOOK_READ = "wubook-lu"  # source de mon prix lu dans WuBook, pour 1 à 4 adultes, dans les types de chambres choisis page « Synchro WuBook »
+BOOKING = "booking"  # source de mon prix public lu sur la page Booking de mon hôtel, pour 1 à 4 adultes
 MY_SOURCES = (WUBOOK, WUBOOK_READ)  # les autres sources donnent des prix publics
 
 
@@ -21,7 +22,7 @@ class PrixHotel(SQLModel, table=True):
     nuit: str = Field(primary_key=True)  # 2027-05-12
     hotel: str = Field(primary_key=True)  # Hotel.short
     prix: float | None = None  # euros, TVA comprise, sans la taxe de séjour. Vide : aucune offre à ce relevé, hôtel complet ou fermé
-    source: str  # wubook, wubook-lu, direct, xotelo, agoda, trip, ou sheet (repris de l'ancien Google Sheet)
+    source: str  # wubook, wubook-lu, booking, direct, xotelo, agoda, trip, ou sheet (repris de l'ancien Google Sheet)
     adulte: int = Field(primary_key=True)
 
 
@@ -79,6 +80,7 @@ class Hotel(SQLModel, table=True):
     short: str = Field(unique=True)  # nom court, et nom de l'hôtel dans l'historique des prix
     id_tripadvisor: str = Field(unique=True)  # sert à relever les prix sur Xotelo
     url_expedia: str | None = None
+    url_booking: str | None = None  # page de mon hôtel sur Booking, où mes prix sont lus
     direct: str | None = None  # module de scraper/ et identifiant de l'hôtel sur son site, par exemple « scrape_reservit:233/477513 »
 
     mon_hotel: bool = False
